@@ -386,6 +386,33 @@ impl Browser {
             let accels: Vec<&str> = accels.iter().map(String::as_str).collect();
             app.set_accels_for_action(&format!("win.{name}"), &accels);
         }
+
+        // Bound mouse buttons, anywhere in the window. Capture phase, so a
+        // bound click doesn't reach the page; other clicks pass through.
+        let click = gtk::GestureClick::builder()
+            .button(0)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        click.connect_pressed({
+            let browser = self.clone();
+            move |click, _, _, _| {
+                let button = click.current_button();
+                let held = click.current_event_state() & gtk::accelerator_get_default_mod_mask();
+                let bound = browser
+                    .config
+                    .buttons
+                    .iter()
+                    .find(|b| b.button == button && b.modifiers == held);
+                let Some(bound) = bound else {
+                    click.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                };
+                click.set_state(gtk::EventSequenceState::Claimed);
+                let action = format!("win.{}", bound.action);
+                let _ = WidgetExt::activate_action(&browser.window, &action, None);
+            }
+        });
+        self.window.add_controller(click);
     }
 
     /// Loads `input`, resolved like typed text, in the current tab.

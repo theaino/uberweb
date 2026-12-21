@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use webkit6::{CookieAcceptPolicy, glib, gtk};
 
-/// Window actions that keys can be bound to, with their default bindings.
-/// The names are used in the config's `keys` block and as `win.<name>` actions.
+/// Window actions that keys and mouse buttons can be bound to, with their
+/// default bindings. The names are used in the config's `keys` block and as
+/// `win.<name>` actions. A binding is a GTK accelerator, or `Button<n>` with
+/// optional modifiers (`<Control>Button2`) for mouse button `n`.
 pub const ACTIONS: &[(&str, &[&str])] = &[
-    ("back", &["<Alt>Left"]),
-    ("forward", &["<Alt>Right"]),
+    ("back", &["<Alt>Left", "Button8"]),
+    ("forward", &["<Alt>Right", "Button9"]),
     ("reload", &["F5", "<Control>r"]),
     ("new-tab", &["<Control>t"]),
     ("close-tab", &["<Control>w"]),
@@ -29,6 +31,15 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("zoom-reset", &["<Control>0"]),
     ("mute", &["<Control>m"]),
 ];
+
+/// A mouse button, with the modifiers held while clicking it, bound to an action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonBinding {
+    pub modifiers: gtk::gdk::ModifierType,
+    /// GDK button number: 1 is the primary button, 8 and 9 the usual side buttons.
+    pub button: u32,
+    pub action: &'static str,
+}
 
 /// Background and text colors of a highlight, as CSS colors.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +140,8 @@ pub struct Config {
     pub select_on_focus: SelectOnFocus,
     /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
     pub keys: Vec<(&'static str, Vec<String>)>,
+    /// Mouse buttons bound in the `keys` block.
+    pub buttons: Vec<ButtonBinding>,
 }
 
 impl Default for Config {
@@ -150,7 +163,23 @@ impl Default for Config {
             },
             keys: ACTIONS
                 .iter()
-                .map(|(name, accels)| (*name, accels.iter().map(|a| a.to_string()).collect()))
+                .map(|(name, accels)| {
+                    let accels = accels.iter().filter(|a| parse_button(0, a).is_none());
+                    (*name, accels.map(|a| a.to_string()).collect())
+                })
+                .collect(),
+            buttons: ACTIONS
+                .iter()
+                .flat_map(|(name, bindings)| {
+                    bindings.iter().filter_map(|b| {
+                        let (modifiers, button) = parse_button(0, b)?.ok()?;
+                        Some(ButtonBinding {
+                            modifiers,
+                            button,
+                            action: name,
+                        })
+                    })
+                })
                 .collect(),
         }
     }
@@ -294,7 +323,7 @@ fn parse(text: &str) -> Result<Config, Error> {
                 }
                 config.select_on_focus = fields;
             }
-            "keys" => parse_keys(node, &mut config.keys)?,
+            "keys" => parse_keys(node, &mut config.keys, &mut config.buttons)?,
             _ => {
                 return Err(error(
                     node.span().offset(),
@@ -306,15 +335,20 @@ fn parse(text: &str) -> Result<Config, Error> {
     Ok(config)
 }
 
-/// `keys { <action> "<accelerator>"... }`. Actions that aren't listed keep
-/// their defaults; an action listed without accelerators is left unbound.
-fn parse_keys(node: &KdlNode, keys: &mut [(&'static str, Vec<String>)]) -> Result<(), Error> {
+/// `keys { <action> "<accelerator>"|"<modifiers>Button<n>"... }`. Actions
+/// that aren't listed keep their default keys and buttons; an action listed
+/// without bindings is left unbound.
+fn parse_keys(
+    node: &KdlNode,
+    keys: &mut [(&'static str, Vec<String>)],
+    buttons: &mut Vec<ButtonBinding>,
+) -> Result<(), Error> {
     let children = block(node)?;
     let mut seen = HashSet::new();
     for binding in children.nodes() {
         let action = binding.name().value();
         let offset = binding.span().offset();
-        let Some((_, accels)) = keys.iter_mut().find(|(name, _)| *name == action) else {
+        let Some((name, accels)) = keys.iter_mut().find(|(name, _)| *name == action) else {
             let known: Vec<_> = ACTIONS.iter().map(|(name, _)| *name).collect();
             return Err(error(
                 offset,
@@ -327,13 +361,27 @@ fn parse_keys(node: &KdlNode, keys: &mut [(&'static str, Vec<String>)]) -> Resul
         if !seen.insert(action) {
             return Err(error(offset, format!("`{action}` is bound twice")));
         }
-        *accels = strings(binding)?;
-        for accel in accels.iter() {
-            if gtk::accelerator_parse(accel).is_none() {
+        let name: &'static str = name;
+        accels.clear();
+        buttons.retain(|b| b.action != name);
+        for text in strings(binding)? {
+            if let Some(parsed) = parse_button(offset, &text) {
+                let (modifiers, button) = parsed?;
+                buttons.push(ButtonBinding {
+                    modifiers,
+                    button,
+                    action: name,
+                });
+            } else if gtk::accelerator_parse(&text).is_none() {
                 return Err(error(
                     offset,
-                    format!("invalid key `{accel}`; use GTK syntax like \"<Control><Shift>t\""),
+                    format!(
+                        "invalid key `{text}`; use GTK syntax like \"<Control><Shift>t\", \
+                         or \"Button8\" for a mouse button"
+                    ),
                 ));
+            } else {
+                accels.push(text);
             }
         }
     }
@@ -377,6 +425,35 @@ fn parse_permissions(node: &KdlNode) -> Result<HashMap<String, HashMap<Permissio
 }
 
 /// Modifiers alone in GTK syntax, like `<Control><Shift>`.
+/// A mouse-button binding, `<modifiers>Button<n>`, as modifiers and button
+/// number. `None` if `text` doesn't name a button, so it is a key.
+fn parse_button(offset: usize, text: &str) -> Option<Result<(gtk::gdk::ModifierType, u32), Error>> {
+    let split = text.rfind('>').map_or(0, |i| i + 1);
+    let (modifiers, key) = text.split_at(split);
+    let number = key
+        .get(..6)
+        .filter(|k| k.eq_ignore_ascii_case("button"))
+        .map(|_| &key[6..])?;
+    Some((|| {
+        let button = number
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| {
+                error(
+                    offset,
+                    format!("invalid mouse button `{text}`; use a button number like \"Button8\""),
+                )
+            })?;
+        let modifiers = if modifiers.is_empty() {
+            gtk::gdk::ModifierType::empty()
+        } else {
+            parse_modifiers(offset, modifiers)?
+        };
+        Ok((modifiers, button))
+    })())
+}
+
 fn parse_modifiers(offset: usize, text: &str) -> Result<gtk::gdk::ModifierType, Error> {
     use gtk::gdk::ModifierType as M;
     let bad = || {
@@ -633,6 +710,47 @@ mod tests {
             parse("select-on-focus").ok().unwrap().select_on_focus,
             SelectOnFocus::default()
         );
+    }
+
+    #[test]
+    fn reads_mouse_buttons() {
+        use gtk::gdk::ModifierType as M;
+        let defaults = Config::default();
+        assert!(defaults.buttons.contains(&ButtonBinding {
+            modifiers: M::empty(),
+            button: 8,
+            action: "back",
+        }));
+        let back = |c: &Config| c.keys.iter().find(|(n, _)| *n == "back").unwrap().1.clone();
+        assert_eq!(back(&defaults), ["<Alt>Left"]);
+
+        let config = parse("keys { back \"<Control>Button2\"\nclose-tab \"button10\" }")
+            .ok()
+            .unwrap();
+        assert_eq!(back(&config), [] as [&str; 0]);
+        let bound = |action| -> Vec<_> {
+            config
+                .buttons
+                .iter()
+                .filter(|b| b.action == action)
+                .map(|b| (b.modifiers, b.button))
+                .collect()
+        };
+        assert_eq!(bound("back"), [(M::CONTROL_MASK, 2)]);
+        assert_eq!(bound("forward"), [(M::empty(), 9)]);
+        assert_eq!(bound("close-tab"), [(M::empty(), 10)]);
+        assert!(
+            parse("keys { forward }")
+                .ok()
+                .unwrap()
+                .buttons
+                .iter()
+                .all(|b| b.action != "forward")
+        );
+
+        assert!(message("keys { back \"Button\" }").contains("mouse button"));
+        assert!(message("keys { back \"Button0\" }").contains("mouse button"));
+        assert!(message("keys { back \"<Hyper>Button8\" }").contains("modifiers"));
     }
 
     #[test]

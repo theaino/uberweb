@@ -32,6 +32,8 @@ file with errors stops the browser with the line and column of the problem.
 - Camera, microphone, screen sharing, location and notification requests are
   answered by the config's `permissions` block, or asked each time.
 - Ctrl+click or middle-click opens a link in a background tab.
+- The mouse side buttons go back and forward. Any mouse button, with or
+  without modifiers, can be bound to an action in the `keys` block.
 - Find in page shows "current/total" and marks the current match in its own
   color (`find` in the config). It doesn't search inside iframes.
 - Ctrl+scroll zooms (`scroll-zoom`), as do the zoom keys. While a tab's zoom

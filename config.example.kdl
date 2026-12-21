@@ -44,11 +44,13 @@ permissions {
     // "www.openstreetmap.org" location="allow"
 }
 
-// Key bindings in GTK accelerator syntax. Unlisted actions keep their
-// defaults; an action listed with no keys is unbound, e.g. `close-tab`.
+// Key bindings in GTK accelerator syntax, and mouse buttons as "Button<n>"
+// with optional modifiers, e.g. "<Control>Button2". 8 and 9 are the usual
+// side buttons. Unlisted actions keep their defaults; an action listed with
+// no bindings is unbound, e.g. `stop`.
 keys {
-    back "<Alt>Left"
-    forward "<Alt>Right"
+    back "<Alt>Left" "Button8"
+    forward "<Alt>Right" "Button9"
     reload "F5" "<Control>r"
     stop
     new-tab "<Control>t"

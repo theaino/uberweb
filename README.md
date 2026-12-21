@@ -106,6 +106,10 @@ programs.uberweb = {
 - Ctrl+click or middle-click opens a link in a background tab.
 - Ctrl+Tab and Ctrl+Shift+Tab cycle through tabs, Alt+1 to Alt+8 pick one,
   Alt+9 the last; Ctrl+Shift+PgUp/PgDn move the current tab.
+- A tab dragged over a tab bar, its own or another window's, moves into it
+  where the pointer is, and stays when dropped there. Dropped anywhere else,
+  it opens in a new window; Escape puts it back. A window closes when its
+  last tab is dragged to another.
 - The mouse side buttons go back and forward. Any mouse button, with or
   without modifiers, can be bound to an action in the `keys` block.
 - Find in page shows "current/total" and marks the current match in its own

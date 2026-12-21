@@ -3,7 +3,7 @@
 //! Stored as a tab-separated text file, one line per record:
 //! `<unix time>\t<visits>\t<uri>\t<title>`. Visits and title changes are
 //! appended; on startup the records are merged into one line per page and
-//! the file is rewritten.
+//! the file is rewritten. Pages are recorded without their query string and fragment.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -69,7 +69,7 @@ impl History {
             Ok(text) => {
                 for line in text.lines() {
                     if let Some((uri, record)) = parse_line(line) {
-                        merge(&mut entries, uri, record);
+                        merge(&mut entries, page_address(&uri), record);
                     }
                 }
             }
@@ -100,7 +100,7 @@ impl History {
     /// Records a visit to `uri`.
     pub fn visit(&mut self, uri: &str, title: &str) {
         self.record(
-            uri.to_owned(),
+            page_address(uri),
             Entry {
                 title: title.to_owned(),
                 visits: 1,
@@ -111,12 +111,13 @@ impl History {
 
     /// Updates the title of an already visited page.
     pub fn set_title(&mut self, uri: &str, title: &str) {
-        match self.entries.get(uri) {
+        let uri = page_address(uri);
+        match self.entries.get(&uri) {
             Some(entry) if !title.is_empty() && entry.title != title => {}
             _ => return,
         }
         self.record(
-            uri.to_owned(),
+            uri,
             Entry {
                 title: title.to_owned(),
                 visits: 0,
@@ -174,6 +175,13 @@ impl History {
             })
             .collect()
     }
+}
+
+/// `uri` without its query string and fragment:
+/// `https://a.test/p?q=1#top` becomes `https://a.test/p`.
+fn page_address(uri: &str) -> String {
+    let end = uri.find(['?', '#']).unwrap_or(uri.len());
+    uri[..end].to_owned()
 }
 
 fn merge(entries: &mut HashMap<String, Entry>, uri: String, record: Entry) {
@@ -296,6 +304,22 @@ mod tests {
         history.visit("http://example.com/", "");
         assert_eq!(uris(&history, "https://n")[0], "https://news.test/example");
         assert_eq!(uris(&history, "exa")[0], "http://example.com/");
+    }
+
+    #[test]
+    fn drops_the_query_and_fragment() {
+        assert_eq!(page_address("https://a.test/p?q=1#top"), "https://a.test/p");
+        assert_eq!(page_address("https://a.test/p?q=1"), "https://a.test/p");
+        assert_eq!(page_address("https://a.test/p#x?y"), "https://a.test/p");
+        assert_eq!(page_address("https://a.test/"), "https://a.test/");
+
+        let mut history = History::default();
+        history.visit("https://a.test/search?q=secret", "");
+        history.set_title("https://a.test/search?q=other", "Search");
+        let found = history.search("a.test", 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uri, "https://a.test/search");
+        assert_eq!(found[0].title, "Search");
     }
 
     #[test]

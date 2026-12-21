@@ -555,7 +555,13 @@ impl Browser {
         view.connect_decide_policy({
             let browser = self.clone();
             let page = weak_page.clone();
-            move |_, decision, kind| {
+            let reloaded = Cell::new(false);
+            move |view, decision, kind| {
+                if kind == PolicyDecisionType::Response
+                    && retry_lost_response(view, decision, &reloaded)
+                {
+                    return true;
+                }
                 page.upgrade()
                     .is_some_and(|page| browser.decide_policy(&page, decision, kind))
             }
@@ -901,4 +907,48 @@ fn tab_title(view: &webkit6::WebView) -> String {
         .filter(|t| !t.is_empty())
         .or_else(|| view.uri())
         .map_or_else(|| "New Tab".to_owned(), |t| t.to_string())
+}
+
+/// Reloads a tab once when WebKit loses the page's response, which it hands
+/// over empty: no status, URI or type. That happens on the first visit to a
+/// page that a service worker answers from its navigation preload (YouTube)
+/// and whose headers move it to a new web process: the response doesn't
+/// make the move. Ignored, the tab stays blank; downloaded, it saves an
+/// empty file. A reload starts in the new process and works. `reloaded`
+/// is the tab's own: it allows one reload until a page loads normally.
+fn retry_lost_response(
+    view: &webkit6::WebView,
+    decision: &webkit6::PolicyDecision,
+    reloaded: &Cell<bool>,
+) -> bool {
+    let Some(response) = decision
+        .downcast_ref::<ResponsePolicyDecision>()
+        .filter(|r| r.is_main_frame_main_resource())
+    else {
+        return false;
+    };
+    // Non-HTTP pages (file:) have no status either, but have a URI.
+    if response
+        .response()
+        .is_some_and(|r| r.status_code() != 0 || r.uri().is_some_and(|u| !u.is_empty()))
+    {
+        reloaded.set(false);
+        return false;
+    }
+    decision.ignore();
+    // Reloading a form's POST would send it again.
+    let get = response
+        .request()
+        .and_then(|r| r.http_method())
+        .is_none_or(|m| m.eq_ignore_ascii_case("GET"));
+    if get && !reloaded.replace(true) {
+        // After WebKit is done with this load, not inside its decision.
+        let view = view.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(view) = view.upgrade() {
+                view.reload();
+            }
+        });
+    }
+    true
 }

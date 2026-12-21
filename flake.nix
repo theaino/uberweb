@@ -44,6 +44,13 @@
             wrapGAppsHook4
           ];
           buildInputs = buildInputsFor pkgs;
+          # The web process extension, where uberweb looks for it: in
+          # lib/uberweb beside bin, apart from other libraries, as WebKit
+          # loads every library in that folder.
+          postInstall = ''
+            mkdir -p $out/lib/uberweb
+            mv $out/lib/libuberweb_webext.so $out/lib/uberweb/
+          '';
         };
       });
 

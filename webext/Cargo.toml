@@ -1,0 +1,13 @@
+[package]
+name = "uberweb-webext"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+adblock = "0.13.11"
+serde_json = "1.0.157"
+webkit-web-process-extension6 = "0.6.0"

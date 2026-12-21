@@ -12,7 +12,7 @@ use webkit6::{
 use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
-use crate::{address, web};
+use crate::{adblock, address, web};
 
 /// What a window action does when triggered.
 type Activate = fn(&Rc<Browser>);
@@ -32,7 +32,8 @@ struct Browser {
     config: Rc<Config>,
     session: webkit6::NetworkSession,
     settings: webkit6::Settings,
-    /// Shared by all tabs; holds the find highlight colors.
+    /// Shared by all tabs; holds the find highlight colors and the ad
+    /// blocking rules.
     content: webkit6::UserContentManager,
     history: Rc<RefCell<History>>,
     window: adw::ApplicationWindow,
@@ -226,6 +227,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         address_padding: Cell::new(-1),
     });
     browser.install_actions(app);
+    adblock::attach(&config.adblock, &browser.content, &toasts);
 
     address.connect_activate({
         let browser = browser.clone();

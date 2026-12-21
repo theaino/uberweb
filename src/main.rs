@@ -1,5 +1,6 @@
 //! uberweb: a minimal WebKitGTK browser driven by one declarative config.
 
+mod adblock;
 mod address;
 mod browser;
 mod completion;

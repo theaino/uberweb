@@ -106,6 +106,53 @@ pub struct SelectOnFocus {
     pub find: bool,
 }
 
+/// Ad and tracker blocking: the config's `adblock` block.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct Adblock {
+    /// Whether to block at all. Off keeps the other settings, so turning
+    /// blocking back on is one word.
+    pub enabled: bool,
+    /// Filter lists in uBlock Origin / Adblock Plus or hosts-file syntax.
+    pub lists: Vec<FilterList>,
+    /// Hosts whose pages, and their subdomains' pages, aren't blocked in.
+    /// Lowercase ASCII (punycode).
+    pub allow: Vec<String>,
+    /// Days after which a list from the web is downloaded again.
+    pub update_days: u32,
+}
+
+/// Where a filter list comes from.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub enum FilterList {
+    Url(String),
+    File(PathBuf),
+}
+
+/// The lists uBlock Origin enables by default, minus its malware lists.
+const DEFAULT_FILTER_LISTS: &[&str] = &[
+    "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+    "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
+    "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
+    "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+    "https://easylist.to/easylist/easylist.txt",
+    "https://easylist.to/easylist/easyprivacy.txt",
+    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext",
+];
+
+impl Default for Adblock {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lists: DEFAULT_FILTER_LISTS
+                .iter()
+                .map(|url| FilterList::Url((*url).to_owned()))
+                .collect(),
+            allow: Vec::new(),
+            update_days: 4,
+        }
+    }
+}
+
 /// The text fields `select-on-focus` names.
 #[derive(Clone, Copy)]
 enum Field {
@@ -138,6 +185,7 @@ pub struct Config {
     pub scroll_zoom: Option<gtk::gdk::ModifierType>,
     /// Find-in-page highlight colors.
     pub find: FindColors,
+    pub adblock: Adblock,
     /// Text fields that select all their text when focused.
     pub select_on_focus: SelectOnFocus,
     /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
@@ -160,6 +208,7 @@ impl Default for Config {
             permissions: HashMap::new(),
             scroll_zoom: Some(gtk::gdk::ModifierType::CONTROL_MASK),
             find: FindColors::default(),
+            adblock: Adblock::default(),
             select_on_focus: SelectOnFocus {
                 address: true,
                 find: true,
@@ -321,6 +370,7 @@ fn parse(text: &str) -> Result<Config, Error> {
                 }
             }
             "find" => parse_find(node, &mut config.find)?,
+            "adblock" => parse_adblock(node, &mut config.adblock)?,
             "select-on-focus" => {
                 let mut fields = SelectOnFocus::default();
                 for name in strings(node)? {
@@ -538,6 +588,117 @@ fn parse_find(node: &KdlNode, find: &mut FindColors) -> Result<(), Error> {
     Ok(())
 }
 
+/// `adblock { enabled #true|#false; lists { "<url or path>"... }
+/// allow { "<host>"... }; update-days <n> }`.
+/// Settings that aren't given keep their defaults.
+fn parse_adblock(node: &KdlNode, adblock: &mut Adblock) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for child in block(node)?.nodes() {
+        let offset = child.span().offset();
+        let name = child.name().value();
+        if !seen.insert(name) {
+            return Err(error(offset, format!("`{name}` is set twice")));
+        }
+        match name {
+            "enabled" => {
+                adblock.enabled = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "lists" => {
+                adblock.lists = names(child)?
+                    .into_iter()
+                    .map(|(offset, list)| parse_filter_list(offset, list))
+                    .collect::<Result<_, _>>()?;
+            }
+            "allow" => {
+                adblock.allow = names(child)?
+                    .into_iter()
+                    .map(|(offset, host)| parse_host(offset, host))
+                    .collect::<Result<_, _>>()?;
+            }
+            "update-days" => {
+                adblock.update_days =
+                    single_value(child, "a whole number of days, at least 1", |v| {
+                        v.as_integer()
+                            .and_then(|i| u32::try_from(i).ok())
+                            .filter(|days| *days >= 1)
+                    })?;
+            }
+            _ => {
+                return Err(error(
+                    offset,
+                    format!(
+                        "unknown `adblock` setting `{name}`; known: enabled, lists, allow, update-days"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A filter list's URL, or its path: absolute or starting with `~/`.
+fn parse_filter_list(offset: usize, text: &str) -> Result<FilterList, Error> {
+    if text.starts_with("https://") || text.starts_with("http://") {
+        return Ok(FilterList::Url(text.to_owned()));
+    }
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => glib::home_dir().join(rest),
+        None => PathBuf::from(text),
+    };
+    if !path.is_absolute() {
+        return Err(error(
+            offset,
+            format!(
+                "filter list `{text}` must be an http(s) URL, an absolute path or a path starting with ~/"
+            ),
+        ));
+    }
+    Ok(FilterList::File(path))
+}
+
+/// A host name, like `example.com`, in the ASCII form WebKit wants.
+fn parse_host(offset: usize, text: &str) -> Result<String, Error> {
+    let bad = || {
+        error(
+            offset,
+            format!(
+                "`{text}` isn't a host name; give one like \"example.com\", without https:// or a path"
+            ),
+        )
+    };
+    let ascii = glib::hostname_to_ascii(text)
+        .ok_or_else(bad)?
+        .to_lowercase();
+    let valid = !ascii.is_empty()
+        && ascii.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if valid { Ok(ascii) } else { Err(bad()) }
+}
+
+/// The names of a node's children, with their offsets, for blocks that are
+/// plain lists like `lists { "a"; "b" }`.
+fn names(node: &KdlNode) -> Result<Vec<(usize, &str)>, Error> {
+    block(node)?
+        .nodes()
+        .iter()
+        .map(|child| {
+            let offset = child.span().offset();
+            if !child.entries().is_empty() || child.children().is_some() {
+                let name = node.name().value();
+                return Err(error(
+                    offset,
+                    format!(
+                        "`{name}` takes one string per line, like \"{}\"",
+                        child.name().value()
+                    ),
+                ));
+            }
+            Ok((offset, child.name().value()))
+        })
+        .collect()
+}
+
 /// The children of a node that must be a block without values.
 fn block(node: &KdlNode) -> Result<&KdlDocument, Error> {
     let name = node.name().value();
@@ -679,6 +840,12 @@ mod tests {
         assert!(message("scroll-zoom \"<Control>x\"").contains("modifiers"));
         assert!(message("find { match background=\"nope\" }").contains("color"));
         assert!(message("find { other text=\"red\" }").contains("unknown"));
+        assert!(message("adblock { lists { \"lists/easylist.txt\" } }").contains("absolute"));
+        assert!(message("adblock { allow { \"https://a.test/\" } }").contains("host name"));
+        assert!(message("adblock { allow { \"a.test\" x=1 } }").contains("one string"));
+        assert!(message("adblock { update-days 0 }").contains("at least 1"));
+        assert!(message("adblock { enabled \"no\" }").contains("#true"));
+        assert!(message("adblock { block }").contains("unknown"));
     }
 
     #[test]
@@ -721,6 +888,54 @@ mod tests {
             parse("select-on-focus").ok().unwrap().select_on_focus,
             SelectOnFocus::default()
         );
+    }
+
+    #[test]
+    fn example_adblock_is_the_default() {
+        // Only this block: the `keys` block needs GTK.
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let node = document.get("adblock").unwrap();
+        let mut adblock = Adblock::default();
+        adblock.lists.clear();
+        parse_adblock(node, &mut adblock)
+            .map_err(|e| e.message)
+            .unwrap();
+        assert_eq!(adblock, Adblock::default());
+    }
+
+    #[test]
+    fn reads_adblock() {
+        let config = parse(
+            "adblock {\n  lists {\n    \"https://l.test/a.txt\"\n    \"/etc/hosts\"\n  }\n  \
+             allow {\n    \"Good.Test\"\n    \"bücher.test\"\n  }\n  update-days 7\n}",
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            config.adblock,
+            Adblock {
+                enabled: true,
+                lists: vec![
+                    FilterList::Url("https://l.test/a.txt".to_owned()),
+                    FilterList::File("/etc/hosts".into()),
+                ],
+                allow: vec!["good.test".to_owned(), "xn--bcher-kva.test".to_owned()],
+                update_days: 7,
+            }
+        );
+        let config = parse("adblock { allow { \"a.test\" } }").ok().unwrap();
+        assert_eq!(config.adblock.lists, Adblock::default().lists);
+        assert!(
+            parse("adblock { lists {} }")
+                .ok()
+                .unwrap()
+                .adblock
+                .lists
+                .is_empty()
+        );
+        let config = parse("adblock { enabled #false }").ok().unwrap();
+        assert!(!config.adblock.enabled);
+        assert_eq!(config.adblock.lists, Adblock::default().lists);
     }
 
     #[test]

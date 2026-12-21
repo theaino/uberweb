@@ -10,3 +10,16 @@ webkit6 = "0.6.1"
 gtk4 = { version = "0.11", features = ["v4_10"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 kdl = "6"
+adblock = { version = "0.13.11", features = ["content-blocking", "css-validation", "resource-assembler"] }
+serde_json = "1.0.157"
+tar = "0.4.47"
+flate2 = "1.1.11"
+regex = "1.13.2"
+base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+
+# webext is the WebKit web process extension: a library WebKit loads into
+# each page's process, where it blocks requests and runs scriptlets.
+[workspace]
+members = ["webext"]
+default-members = [".", "webext"]

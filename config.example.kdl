@@ -40,6 +40,37 @@ cookies "no-third-party"
 // Folder downloads are saved to. Defaults to the XDG download folder.
 // downloads "~/Downloads"
 
+// Ad and tracker blocking, with filter lists in uBlock Origin / Adblock Plus
+// syntax or hosts-file syntax, applied by adblock-rust (Brave's engine) and
+// WebKit's content blocker: blocking, redirects, $removeparam, scriptlets
+// (`+js(...)`, from uBlock Origin's latest release) and element hiding,
+// procedural filters (`:has-text(...)`) included. Scriptlets that uBO only
+// lets trusted lists use work in uBO's own lists and in local files.
+adblock {
+    // #false turns blocking off and keeps the settings below.
+    enabled #true
+    // URLs or local files (absolute, or starting with ~/). Listing any
+    // replaces this default set: uBlock Origin's default lists, minus its
+    // malware lists.
+    lists {
+        "https://ublockorigin.github.io/uAssets/filters/filters.txt"
+        "https://ublockorigin.github.io/uAssets/filters/privacy.txt"
+        "https://ublockorigin.github.io/uAssets/filters/unbreak.txt"
+        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt"
+        "https://easylist.to/easylist/easylist.txt"
+        "https://easylist.to/easylist/easyprivacy.txt"
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext"
+        // "~/.config/uberweb/my-filters.txt"
+    }
+    // Sites where nothing is blocked, subdomains included.
+    allow {
+        // "example.com"
+    }
+    // Lists from the web are downloaded again after this many days. Local
+    // files are re-read hourly.
+    update-days 4
+}
+
 // Answers to site requests, by host. A permission is "allow" or "deny";
 // requests not answered here are asked each time. Permissions: camera,
 // microphone, screen, location, notifications.

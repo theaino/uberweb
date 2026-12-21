@@ -86,6 +86,8 @@ programs.uberweb = {
 - Camera, microphone, screen sharing, location and notification requests are
   answered by the config's `permissions` block, or asked each time.
 - Ctrl+click or middle-click opens a link in a background tab.
+- Ctrl+Tab and Ctrl+Shift+Tab cycle through tabs, Alt+1 to Alt+8 pick one,
+  Alt+9 the last; Ctrl+Shift+PgUp/PgDn move the current tab.
 - The mouse side buttons go back and forward. Any mouse button, with or
   without modifiers, can be bound to an action in the `keys` block.
 - Find in page shows "current/total" and marks the current match in its own

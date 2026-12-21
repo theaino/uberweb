@@ -21,6 +21,19 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("new-tab", &["<Control>t"]),
     ("close-tab", &["<Control>w"]),
     ("focus-address", &["<Control>l", "F6"]),
+    ("next-tab", &["<Control>Tab", "<Control>Page_Down"]),
+    ("previous-tab", &["<Control><Shift>Tab", "<Control>Page_Up"]),
+    ("tab-1", &["<Alt>1"]),
+    ("tab-2", &["<Alt>2"]),
+    ("tab-3", &["<Alt>3"]),
+    ("tab-4", &["<Alt>4"]),
+    ("tab-5", &["<Alt>5"]),
+    ("tab-6", &["<Alt>6"]),
+    ("tab-7", &["<Alt>7"]),
+    ("tab-8", &["<Alt>8"]),
+    ("last-tab", &["<Alt>9"]),
+    ("move-tab-left", &["<Control><Shift>Page_Up"]),
+    ("move-tab-right", &["<Control><Shift>Page_Down"]),
     ("stop", &[]),
     ("print", &["<Control>p"]),
     ("find", &["<Control>f"]),
@@ -1024,6 +1037,24 @@ mod tests {
             .map_err(|e| e.message)
             .unwrap();
         assert_eq!(bitwarden, Bitwarden::default());
+    }
+
+    #[test]
+    #[ignore = "needs a display: key bindings are validated with GTK"]
+    fn example_keys_are_the_defaults() {
+        gtk::init().unwrap();
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let mut config = Config::default();
+        parse_keys(
+            document.get("keys").unwrap(),
+            &mut config.keys,
+            &mut config.buttons,
+        )
+        .map_err(|e| e.message)
+        .unwrap();
+        let defaults = Config::default();
+        assert_eq!(config.keys, defaults.keys);
+        assert_eq!(config.buttons, defaults.buttons);
     }
 
     #[test]

@@ -75,6 +75,9 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     )));
 
     let tabs = adw::TabView::new();
+    // Its built-in tab shortcuts would bypass the config: the `keys` block
+    // binds the same ones by default.
+    tabs.set_shortcuts(adw::TabViewShortcuts::empty());
     let address = gtk::Entry::builder()
         .hexpand(true)
         .input_purpose(gtk::InputPurpose::Url)
@@ -245,10 +248,21 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     });
     // Leaving the address entry, or Escape in it, drops what was typed and
     // shows the page's address again. Escape also returns to the page.
+    // Switching to another window keeps what was typed: GTK sends the leave
+    // then too, with the window already inactive.
     let focus = gtk::EventControllerFocus::new();
     focus.connect_leave({
         let browser = browser.clone();
-        move |_| browser.show_address()
+        move |controller| {
+            let window_active = controller
+                .widget()
+                .and_then(|w| w.root())
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|w| w.is_active());
+            if window_active {
+                browser.show_address();
+            }
+        }
     });
     address.add_controller(focus);
     select_on_focus(&address, config.select_on_focus.address);
@@ -275,6 +289,20 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         move |_| {
             browser.find_bar.set_search_mode(false);
             browser.sync();
+            // sync() leaves a focused address entry alone, but what was typed
+            // there belonged to the previous tab.
+            let address = &browser.address;
+            if browser.address_focused() {
+                browser.show_address();
+                // After show_address(): text changes in the focused entry
+                // open the suggestions.
+                browser.completion.hide();
+                if browser.config.select_on_focus.address {
+                    address.select_region(0, -1);
+                } else {
+                    address.set_position(-1);
+                }
+            }
         }
     });
     // The audio indicator of a tab mutes and unmutes it.
@@ -347,6 +375,27 @@ impl Browser {
             }),
             ("focus-address", |b| {
                 b.address.grab_focus();
+            }),
+            ("next-tab", |b| b.select_tab(|i, n| (i + 1) % n)),
+            ("previous-tab", |b| b.select_tab(|i, n| (i + n - 1) % n)),
+            ("tab-1", |b| b.select_tab(|_, _| 0)),
+            ("tab-2", |b| b.select_tab(|_, _| 1)),
+            ("tab-3", |b| b.select_tab(|_, _| 2)),
+            ("tab-4", |b| b.select_tab(|_, _| 3)),
+            ("tab-5", |b| b.select_tab(|_, _| 4)),
+            ("tab-6", |b| b.select_tab(|_, _| 5)),
+            ("tab-7", |b| b.select_tab(|_, _| 6)),
+            ("tab-8", |b| b.select_tab(|_, _| 7)),
+            ("last-tab", |b| b.select_tab(|_, n| n - 1)),
+            ("move-tab-left", |b| {
+                if let Some(page) = b.tabs.selected_page() {
+                    b.tabs.reorder_backward(&page);
+                }
+            }),
+            ("move-tab-right", |b| {
+                if let Some(page) = b.tabs.selected_page() {
+                    b.tabs.reorder_forward(&page);
+                }
             }),
             ("print", |b| {
                 b.with_view(|v| {
@@ -428,6 +477,20 @@ impl Browser {
     }
 
     /// Fills the current page from Bitwarden.
+    /// Selects the tab at the position `pick` returns, given the selected
+    /// tab's position and the number of tabs. Positions past the last tab
+    /// do nothing.
+    fn select_tab(&self, pick: impl FnOnce(i32, i32) -> i32) {
+        let count = self.tabs.n_pages();
+        let Some(selected) = self.tabs.selected_page() else {
+            return;
+        };
+        let position = pick(self.tabs.page_position(&selected), count);
+        if position < count {
+            self.tabs.set_selected_page(&self.tabs.nth_page(position));
+        }
+    }
+
     fn fill(&self, what: Fill) {
         self.with_view(|view| bitwarden::fill(&self.config.bitwarden, view, &self.toasts, what));
     }
@@ -786,6 +849,13 @@ impl Browser {
         }
     }
 
+    /// Whether the address entry has the window's focus, also while the
+    /// window is inactive and GTK has cleared its focus state.
+    fn address_focused(&self) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_some_and(|w| w.is_ancestor(&self.address) || w == self.address)
+    }
+
     fn current_view(&self) -> Option<webkit6::WebView> {
         self.tabs.selected_page()?.child().downcast().ok()
     }
@@ -848,11 +918,7 @@ impl Browser {
         }
 
         // Don't overwrite what the user is typing.
-        if !self
-            .address
-            .state_flags()
-            .contains(gtk::StateFlags::FOCUS_WITHIN)
-        {
+        if !self.address_focused() {
             self.show_address();
         }
         let progress = view.estimated_load_progress();

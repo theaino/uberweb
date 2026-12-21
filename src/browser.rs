@@ -46,6 +46,8 @@ pub struct Shared {
     /// Holds the find highlight colors and the ad blocking rules.
     content: webkit6::UserContentManager,
     history: Rc<RefCell<History>>,
+    /// Answers to permission requests that the config doesn't answer.
+    answers: Rc<web::Answers>,
     vault: Rc<Vault>,
     /// The open windows.
     windows: RefCell<Vec<Weak<Browser>>>,
@@ -128,14 +130,17 @@ impl Shared {
 
         Rc::new(Self {
             vault: Vault::new(&config),
-            config,
             session,
             settings: web::settings(),
             content,
             history,
+            answers: Rc::new(web::Answers::open(
+                (!config.ephemeral).then(|| config::data_dir().join("permissions.tsv")),
+            )),
             windows: RefCell::default(),
             windows_opened: Cell::new(0),
             dragged_tab: RefCell::default(),
+            config,
         })
     }
 
@@ -1224,7 +1229,8 @@ impl Browser {
         });
         view.connect_permission_request({
             let config = self.config.clone();
-            move |view, request| web::decide_permission(&config, view, request)
+            let answers = self.shared.answers.clone();
+            move |view, request| web::decide_permission(&config, &answers, view, request)
         });
 
         // Scrolling with the `scroll-zoom` modifiers zooms. Capture phase, so the page doesn't scroll too.

@@ -102,7 +102,9 @@ programs.uberweb = {
 - Downloads are saved to the downloads folder without asking; a toast says
   when they finish and can open the file.
 - Camera, microphone, screen sharing, location and notification requests are
-  answered by the config's `permissions` block, or asked each time.
+  answered by the config's `permissions` block. Others are asked once, and
+  the answer is kept in `permissions.tsv` in the data folder (in memory only
+  when `ephemeral`); delete a line there to be asked again.
 - Ctrl+click or middle-click opens a link in a background tab.
 - Ctrl+Tab and Ctrl+Shift+Tab cycle through tabs, Alt+1 to Alt+8 pick one,
   Alt+9 the last; Ctrl+Shift+PgUp/PgDn move the current tab.

@@ -1,7 +1,11 @@
 //! Website data, downloads and permission requests: the parts of browsing
 //! that aren't about one tab's page.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use webkit6::{CookiePersistentStorage, gio, glib, gtk, prelude::*};
@@ -126,11 +130,84 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// Answers a permission request from the config, or asks if the config
-/// doesn't say. Returns whether the request was handled; unhandled kinds of
-/// requests get WebKit's default answer.
+/// Answers given to permission requests that the config doesn't answer,
+/// kept so they are asked once. Stored as a tab-separated text file, one
+/// answer per line: `<host>\t<permission>\tallow|deny`. Answers are
+/// appended; a later line for the same host and permission wins.
+pub struct Answers {
+    answers: RefCell<HashMap<(String, Permission), bool>>,
+    /// `None` keeps the answers in memory only.
+    path: Option<PathBuf>,
+}
+
+impl Answers {
+    /// Loads the answers at `path`; `None` keeps them in memory. A broken
+    /// file is reported and skipped, since it shouldn't stop the browser.
+    pub fn open(path: Option<PathBuf>) -> Answers {
+        let mut answers = HashMap::new();
+        if let Some(path) = &path {
+            match std::fs::read_to_string(path) {
+                Ok(text) => answers.extend(text.lines().filter_map(parse_answer)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("uberweb: {}: {e}", path.display()),
+            }
+        }
+        Answers {
+            answers: RefCell::new(answers),
+            path,
+        }
+    }
+
+    fn get(&self, host: &str, permission: Permission) -> Option<bool> {
+        self.answers
+            .borrow()
+            .get(&(host.to_owned(), permission))
+            .copied()
+    }
+
+    /// Remembers an answer, and saves it unless kept in memory.
+    fn set(&self, host: &str, permission: Permission, allow: bool) -> std::io::Result<()> {
+        self.answers
+            .borrow_mut()
+            .insert((host.to_owned(), permission), allow);
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.write_all(format_answer(host, permission, allow).as_bytes())
+    }
+}
+
+fn format_answer(host: &str, permission: Permission, allow: bool) -> String {
+    let answer = if allow { "allow" } else { "deny" };
+    format!("{host}\t{}\t{answer}\n", permission.name())
+}
+
+fn parse_answer(line: &str) -> Option<((String, Permission), bool)> {
+    let mut fields = line.split('\t');
+    let host = fields.next()?;
+    let name = fields.next()?;
+    let permission = Permission::ALL.iter().find(|(_, n)| *n == name)?.0;
+    let allow = match fields.next()? {
+        "allow" => true,
+        "deny" => false,
+        _ => return None,
+    };
+    (!host.is_empty() && fields.next().is_none()).then(|| ((host.to_owned(), permission), allow))
+}
+
+/// Answers a permission request from the config, then from earlier answers,
+/// or asks if neither says. Returns whether the request was handled;
+/// unhandled kinds of requests get WebKit's default answer.
 pub fn decide_permission(
     config: &Config,
+    answers: &Rc<Answers>,
     view: &webkit6::WebView,
     request: &webkit6::PermissionRequest,
 ) -> bool {
@@ -143,7 +220,7 @@ pub fn decide_permission(
         .and_then(|uri| glib::Uri::parse(&uri, glib::UriFlags::NONE).ok())
         .and_then(|uri| uri.host())
         .map_or_else(String::new, |h| h.to_string());
-    let answers: Vec<_> = wanted
+    let decided: Vec<_> = wanted
         .iter()
         .map(|p| {
             config
@@ -151,15 +228,22 @@ pub fn decide_permission(
                 .get(&host)
                 .and_then(|site| site.get(p))
                 .copied()
+                .or_else(|| answers.get(&host, *p))
         })
         .collect();
 
-    if answers.contains(&Some(false)) {
+    if decided.contains(&Some(false)) {
         request.deny();
-    } else if answers.iter().all(|a| *a == Some(true)) {
+    } else if decided.iter().all(|a| *a == Some(true)) {
         request.allow();
     } else {
-        ask(view, &host, &wanted, request);
+        let unanswered = wanted
+            .iter()
+            .zip(&decided)
+            .filter(|(_, a)| a.is_none())
+            .map(|(p, _)| *p)
+            .collect();
+        ask(answers, view, host, &wanted, unanswered, request);
     }
     true
 }
@@ -187,10 +271,14 @@ fn permissions_for(request: &webkit6::PermissionRequest) -> Vec<Permission> {
     }
 }
 
+/// Asks whether to allow `wanted`, and remembers the answer for the
+/// `unanswered` ones.
 fn ask(
+    answers: &Rc<Answers>,
     view: &webkit6::WebView,
-    host: &str,
+    host: String,
     wanted: &[Permission],
+    unanswered: Vec<Permission>,
     request: &webkit6::PermissionRequest,
 ) {
     let what = match wanted {
@@ -202,21 +290,41 @@ fn ask(
             format!("use your {}", names.join(" and "))
         }
     };
-    let site = if host.is_empty() { "This page" } else { host };
+    let site = if host.is_empty() { "This page" } else { &host };
+    let body = if host.is_empty() {
+        "Pages without a host are asked each time."
+    } else {
+        "Your answer is remembered. The permissions block of the config overrides it."
+    };
     let dialog = adw::AlertDialog::builder()
         .heading(format!("Allow {site} to {what}?"))
-        .body("You can answer this permanently in the permissions block of the config.")
+        .body(body)
         .close_response("deny")
         .default_response("deny")
         .build();
     dialog.add_responses(&[("deny", "Deny"), ("allow", "Allow")]);
     dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
     let request = request.clone();
+    let answers = answers.clone();
+    let near = view.clone().upcast::<gtk::Widget>();
     dialog.connect_response(None, move |_, response| {
-        if response == "allow" {
+        let allow = response == "allow";
+        if allow {
             request.allow();
         } else {
             request.deny();
+        }
+        if host.is_empty() {
+            return;
+        }
+        for permission in &unanswered {
+            if let Err(e) = answers.set(&host, *permission, allow) {
+                toasts::say(
+                    Some(&near),
+                    &format!("Can't save the answer, so it lasts until uberweb closes: {e}"),
+                );
+                break;
+            }
         }
     });
     dialog.present(Some(view));
@@ -237,5 +345,28 @@ mod tests {
         assert_eq!(unique_path(&dir, ".bashrc"), dir.join(".bashrc (2)"));
         assert_eq!(unique_path(&dir, "../../etc/x"), dir.join("x"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn answers() {
+        let line = format_answer("a.test", Permission::Camera, true);
+        assert_eq!(line, "a.test\tcamera\tallow\n");
+        assert_eq!(
+            parse_answer(line.trim_end()),
+            Some((("a.test".to_owned(), Permission::Camera), true))
+        );
+        assert_eq!(parse_answer("a.test\tteleport\tallow"), None);
+        assert_eq!(parse_answer("a.test\tcamera\tmaybe"), None);
+        assert_eq!(parse_answer("\tcamera\tallow"), None);
+
+        // Later answers win, and survive reopening.
+        let path = std::env::temp_dir().join(format!("uberweb-answers-{}", std::process::id()));
+        let answers = Answers::open(Some(path.clone()));
+        answers.set("a.test", Permission::Camera, true).unwrap();
+        answers.set("a.test", Permission::Camera, false).unwrap();
+        let reopened = Answers::open(Some(path.clone()));
+        assert_eq!(reopened.get("a.test", Permission::Camera), Some(false));
+        assert_eq!(reopened.get("a.test", Permission::Microphone), None);
+        std::fs::remove_file(path).unwrap();
     }
 }

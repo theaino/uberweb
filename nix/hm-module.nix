@@ -209,7 +209,7 @@ in
             microphone = "allow";
           };
         };
-        description = "Answers to site permission requests, by host. Unanswered requests are asked each time.";
+        description = "Answers to site permission requests, by host. Unanswered requests are asked once, and the answer is kept in permissions.tsv in the data folder.";
       };
       keys = mkOption {
         type = types.attrsOf (types.listOf types.str);

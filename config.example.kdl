@@ -115,7 +115,8 @@ bitwarden {
 }
 
 // Answers to site requests, by host. A permission is "allow" or "deny";
-// requests not answered here are asked each time. Permissions: camera,
+// requests not answered here are asked once, and the answer is kept in
+// permissions.tsv in the data folder. Answers here override those. Permissions: camera,
 // microphone, screen, location, notifications.
 permissions {
     // "meet.jit.si" camera="allow" microphone="allow"

@@ -81,6 +81,15 @@ let
       in
       lib.optional (children != [ ]) (node "adblock" { inherit children; })
     )
+    ++ (
+      let
+        b = s.bitwarden;
+        children =
+          opt b.enabled (v: node "enabled" { args = [ v ]; })
+          ++ opt b.command (v: node "command" { args = [ v ]; });
+      in
+      lib.optional (children != [ ]) (node "bitwarden" { inherit children; })
+    )
     ++ lib.optional (s.permissions != { }) (
       node "permissions" {
         children = lib.mapAttrsToList (
@@ -156,6 +165,13 @@ in
         '';
         allow = nullOr (types.listOf types.str) "Sites where nothing is blocked, subdomains included.";
         update-days = nullOr types.ints.positive "Days after which lists from the web are downloaded again.";
+      };
+      bitwarden = {
+        enabled = nullOr types.bool "Whether `fill-login` and `fill-totp` fill from Bitwarden, through rbw.";
+        command = nullOr (types.either types.str types.path) ''
+          The rbw executable: a name looked up in `PATH`, or a path, like
+          `lib.getExe pkgs.rbw`.
+        '';
       };
       permissions = mkOption {
         type = types.attrsOf (

@@ -30,6 +30,8 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("zoom-out", &["<Control>minus"]),
     ("zoom-reset", &["<Control>0"]),
     ("mute", &["<Control>m"]),
+    ("fill-login", &["<Control><Shift>l"]),
+    ("fill-totp", &["<Control><Shift>o"]),
 ];
 
 /// A mouse button, with the modifiers held while clicking it, bound to an action.
@@ -153,6 +155,24 @@ impl Default for Adblock {
     }
 }
 
+/// Filling logins from Bitwarden: the config's `bitwarden` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bitwarden {
+    /// Off by default: the fill actions do nothing until it is turned on.
+    pub enabled: bool,
+    /// The rbw executable: a name looked up in `PATH`, or a path.
+    pub command: String,
+}
+
+impl Default for Bitwarden {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: "rbw".to_owned(),
+        }
+    }
+}
+
 /// The text fields `select-on-focus` names.
 #[derive(Clone, Copy)]
 enum Field {
@@ -186,6 +206,7 @@ pub struct Config {
     /// Find-in-page highlight colors.
     pub find: FindColors,
     pub adblock: Adblock,
+    pub bitwarden: Bitwarden,
     /// Text fields that select all their text when focused.
     pub select_on_focus: SelectOnFocus,
     /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
@@ -209,6 +230,7 @@ impl Default for Config {
             scroll_zoom: Some(gtk::gdk::ModifierType::CONTROL_MASK),
             find: FindColors::default(),
             adblock: Adblock::default(),
+            bitwarden: Bitwarden::default(),
             select_on_focus: SelectOnFocus {
                 address: true,
                 find: true,
@@ -371,6 +393,7 @@ fn parse(text: &str) -> Result<Config, Error> {
             }
             "find" => parse_find(node, &mut config.find)?,
             "adblock" => parse_adblock(node, &mut config.adblock)?,
+            "bitwarden" => parse_bitwarden(node, &mut config.bitwarden)?,
             "select-on-focus" => {
                 let mut fields = SelectOnFocus::default();
                 for name in strings(node)? {
@@ -629,6 +652,41 @@ fn parse_adblock(node: &KdlNode, adblock: &mut Adblock) -> Result<(), Error> {
                     format!(
                         "unknown `adblock` setting `{name}`; known: enabled, lists, allow, update-days"
                     ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `bitwarden { enabled #true|#false; command "<rbw>" }`.
+/// Settings that aren't given keep their defaults.
+fn parse_bitwarden(node: &KdlNode, bitwarden: &mut Bitwarden) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for child in block(node)?.nodes() {
+        let offset = child.span().offset();
+        let name = child.name().value();
+        if !seen.insert(name) {
+            return Err(error(offset, format!("`{name}` is set twice")));
+        }
+        match name {
+            "enabled" => {
+                bitwarden.enabled = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "command" => {
+                let command = single_string(child)?;
+                bitwarden.command = match command.strip_prefix("~/") {
+                    Some(rest) => glib::home_dir().join(rest).to_string_lossy().into_owned(),
+                    None => command,
+                };
+                if bitwarden.command.is_empty() {
+                    return Err(error(offset, "`command` can't be empty"));
+                }
+            }
+            _ => {
+                return Err(error(
+                    offset,
+                    format!("unknown `bitwarden` setting `{name}`; known: enabled, command"),
                 ));
             }
         }
@@ -936,6 +994,36 @@ mod tests {
         let config = parse("adblock { enabled #false }").ok().unwrap();
         assert!(!config.adblock.enabled);
         assert_eq!(config.adblock.lists, Adblock::default().lists);
+    }
+
+    #[test]
+    fn reads_bitwarden() {
+        assert_eq!(parse("").ok().unwrap().bitwarden, Bitwarden::default());
+        assert!(!Bitwarden::default().enabled);
+        let config = parse("bitwarden { enabled #true; command \"/bin/rbw\" }")
+            .ok()
+            .unwrap();
+        assert_eq!(
+            config.bitwarden,
+            Bitwarden {
+                enabled: true,
+                command: "/bin/rbw".to_owned(),
+            }
+        );
+        assert!(message("bitwarden { enabled \"yes\" }").contains("#true"));
+        assert!(message("bitwarden { command \"\" }").contains("empty"));
+        assert!(message("bitwarden { email \"a@b\" }").contains("unknown"));
+        assert!(message("bitwarden #true").contains("block"));
+    }
+
+    #[test]
+    fn example_bitwarden_is_the_default() {
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let mut bitwarden = Bitwarden::default();
+        parse_bitwarden(document.get("bitwarden").unwrap(), &mut bitwarden)
+            .map_err(|e| e.message)
+            .unwrap();
+        assert_eq!(bitwarden, Bitwarden::default());
     }
 
     #[test]

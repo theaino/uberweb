@@ -9,6 +9,7 @@ use webkit6::{
     ResponsePolicyDecision, gdk, gio, glib, gtk, prelude::*,
 };
 
+use crate::bitwarden::{self, Fill};
 use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
@@ -37,6 +38,7 @@ struct Browser {
     content: webkit6::UserContentManager,
     history: Rc<RefCell<History>>,
     window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
     toolbar: adw::ToolbarView,
     tabs: adw::TabView,
     address: gtk::Entry,
@@ -209,6 +211,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         },
         history,
         window: window.clone(),
+        toasts: toasts.clone(),
         toolbar,
         tabs: tabs.clone(),
         address: address.clone(),
@@ -368,11 +371,17 @@ impl Browser {
                 let zoom = b.config.zoom;
                 b.zoom(|_| Some(zoom))
             }),
+            ("fill-login", |b| b.fill(Fill::Login)),
+            ("fill-totp", |b| b.fill(Fill::Totp)),
         ];
         for &(name, activate) in custom {
             let action = gio::SimpleAction::new(name, None);
             let browser = self.clone();
             action.connect_activate(move |_, _| activate(&browser));
+            // Disabled, the keys go to the page as if unbound.
+            if name.starts_with("fill-") {
+                action.set_enabled(self.config.bitwarden.enabled);
+            }
             self.window.add_action(&action);
         }
 
@@ -416,6 +425,11 @@ impl Browser {
             }
         });
         self.window.add_controller(click);
+    }
+
+    /// Fills the current page from Bitwarden.
+    fn fill(&self, what: Fill) {
+        self.with_view(|view| bitwarden::fill(&self.config.bitwarden, view, &self.toasts, what));
     }
 
     /// Loads `input`, resolved like typed text, in the current tab.

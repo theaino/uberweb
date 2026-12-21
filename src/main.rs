@@ -2,6 +2,7 @@
 
 mod adblock;
 mod address;
+mod bitwarden;
 mod browser;
 mod completion;
 mod config;

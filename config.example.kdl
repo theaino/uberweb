@@ -71,6 +71,18 @@ adblock {
     update-days 4
 }
 
+// Filling logins from Bitwarden, through rbw (the unofficial Bitwarden CLI),
+// which must be set up first: `rbw config set email ...`, and a graphical
+// pinentry, as rbw asks for the master password through it. `fill-login`
+// fills the current site's username and password, `fill-totp` its 2FA code;
+// with several logins for the site, a list asks which.
+bitwarden {
+    // Off until set to #true.
+    enabled #false
+    // The rbw executable: a name looked up in PATH, or a path.
+    command "rbw"
+}
+
 // Answers to site requests, by host. A permission is "allow" or "deny";
 // requests not answered here are asked each time. Permissions: camera,
 // microphone, screen, location, notifications.
@@ -99,4 +111,6 @@ keys {
     zoom-out "<Control>minus"
     zoom-reset "<Control>0"
     mute "<Control>m"
+    fill-login "<Control><Shift>l"
+    fill-totp "<Control><Shift>o"
 }

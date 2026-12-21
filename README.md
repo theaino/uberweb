@@ -45,6 +45,7 @@ programs.uberweb = {
     scroll-zoom = false; # off; a string sets the modifiers
     find.match = { background = "#ffe14d"; text = "#000000"; };
     adblock.lists = [ "https://easylist.to/easylist/easylist.txt" ./my-filters.txt ];
+    bitwarden = { enabled = true; command = lib.getExe pkgs.rbw; };
     permissions."meet.jit.si" = { camera = "allow"; microphone = "allow"; };
     keys = { stop = [ "Escape" ]; mute = [ ]; }; # [ ] unbinds
   };
@@ -68,6 +69,15 @@ programs.uberweb = {
   background every few days. This needs the web process extension (`webext`),
   which `cargo build` and the flake build next to the browser; without it,
   only WebKit's content blocker blocks.
+- Logins and 2FA codes can be filled from Bitwarden, through
+  [rbw](https://github.com/doy/rbw), once `bitwarden { enabled #true }` is
+  set: `fill-login` (Ctrl+Shift+L) fills the site's username and password,
+  `fill-totp` (Ctrl+Shift+O) its 2FA code, or copies it when no field fits.
+  With several logins for a site, a list asks which. A login is offered on
+  its URIs' hosts and their subdomains, with the same scheme; only the top
+  frame is filled. rbw needs setting up first (`rbw config set email ...`,
+  `rbw login`), with a graphical pinentry, as it asks for the master
+  password through it.
 - Visited pages are kept in `~/.local/share/uberweb/history.tsv` and
   suggested while typing in the address bar (Up/Down to pick, Enter to open).
   `history-limit` caps how many are kept.

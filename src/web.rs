@@ -34,6 +34,9 @@ pub fn settings() -> webkit6::Settings {
     // Off by default in WebKitGTK; needed for video calls.
     settings.set_enable_media_stream(true);
     settings.set_enable_webrtc(true);
+    // The Web Inspector: the `devtools` action, and Inspect Element in the
+    // context menu.
+    settings.set_enable_developer_extras(true);
     settings
 }
 

@@ -127,4 +127,7 @@ keys {
     mute "<Control>m"
     fill-login "<Control><Shift>l"
     fill-totp "<Control><Shift>o"
+    // Opens or closes the Web Inspector. Inspect Element in the context
+    // menu opens it too.
+    devtools "F12" "<Control><Shift>i"
 }

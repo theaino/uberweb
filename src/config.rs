@@ -45,6 +45,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("mute", &["<Control>m"]),
     ("fill-login", &["<Control><Shift>l"]),
     ("fill-totp", &["<Control><Shift>o"]),
+    ("devtools", &["F12", "<Control><Shift>i"]),
 ];
 
 /// A mouse button, with the modifiers held while clicking it, bound to an action.

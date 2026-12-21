@@ -422,6 +422,17 @@ impl Browser {
             }),
             ("fill-login", |b| b.fill(Fill::Login)),
             ("fill-totp", |b| b.fill(Fill::Totp)),
+            ("devtools", |b| {
+                b.with_view(|v| {
+                    let Some(inspector) = v.inspector() else { return };
+                    // The inspector has its own web view only while it is open.
+                    if inspector.web_view().is_some() {
+                        inspector.close();
+                    } else {
+                        inspector.show();
+                    }
+                })
+            }),
         ];
         for &(name, activate) in custom {
             let action = gio::SimpleAction::new(name, None);

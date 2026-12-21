@@ -97,4 +97,6 @@ programs.uberweb = {
   resets the zoom.
 - Tabs playing audio show a speaker in the tab and the address bar; clicking
   either, or `mute` (Ctrl+M), mutes the tab.
+- `devtools` (F12 or Ctrl+Shift+I) opens or closes WebKit's Web Inspector
+  for the current tab; Inspect Element in the context menu opens it too.
 - Printing and fullscreen video work as usual; see the `keys` block for the shortcuts.

@@ -104,7 +104,10 @@ programs.uberweb = {
 - Camera, microphone, screen sharing, location and notification requests are
   answered by the config's `permissions` block. Others are asked once, and
   the answer is kept in `permissions.tsv` in the data folder (in memory only
-  when `ephemeral`); delete a line there to be asked again.
+  when `ephemeral`); delete a line there to be asked again. The camera is
+  reached through the desktop portal, which asks once itself; if that was
+  denied, pages see no camera until it is reset with
+  `flatpak permission-remove devices camera dev.uberweb.Uberweb`.
 - Ctrl+click or middle-click opens a link in a background tab.
 - Ctrl+Tab and Ctrl+Shift+Tab cycle through tabs, Alt+1 to Alt+8 pick one,
   Alt+9 the last; Ctrl+Shift+PgUp/PgDn move the current tab.

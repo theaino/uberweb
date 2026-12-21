@@ -30,6 +30,7 @@
           gst_all_1.gst-plugins-good # autoaudiosink, VP8/VP9, Opus
           gst_all_1.gst-plugins-bad # WebRTC, MSE, AV1
           gst_all_1.gst-libav # H.264, AAC
+          pipewire # its GStreamer plugin, which WebKit finds cameras with
         ];
     in
     {

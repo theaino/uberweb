@@ -9,7 +9,7 @@ use webkit6::{
     ResponsePolicyDecision, gdk, gio, glib, gtk, prelude::*,
 };
 
-use crate::bitwarden::{self, Fill};
+use crate::bitwarden::{Fill, Vault};
 use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
@@ -38,7 +38,7 @@ struct Browser {
     content: webkit6::UserContentManager,
     history: Rc<RefCell<History>>,
     window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
+    vault: Rc<Vault>,
     toolbar: adw::ToolbarView,
     tabs: adw::TabView,
     address: gtk::Entry,
@@ -119,6 +119,13 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     header.pack_start(&button("go-next-symbolic", "win.forward", "Forward"));
     header.pack_start(&reload);
     header.pack_end(&button("tab-new-symbolic", "win.new-tab", "New Tab"));
+    if config.bitwarden.enabled {
+        header.pack_end(&button(
+            "dialog-password-symbolic",
+            "win.bitwarden-sync",
+            "Sync Bitwarden",
+        ));
+    }
 
     let find_entry = gtk::SearchEntry::builder()
         .placeholder_text("Find in page")
@@ -214,7 +221,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         },
         history,
         window: window.clone(),
-        toasts: toasts.clone(),
+        vault: Vault::new(&config, &toasts),
         toolbar,
         tabs: tabs.clone(),
         address: address.clone(),
@@ -430,6 +437,10 @@ impl Browser {
             }),
             ("fill-login", |b| b.fill(Fill::Login)),
             ("fill-totp", |b| b.fill(Fill::Totp)),
+            ("bitwarden-sync", |b| match b.current_view() {
+                Some(view) => b.vault.sync(&view),
+                None => b.vault.sync(&b.window),
+            }),
             ("devtools", |b| {
                 b.with_view(|v| {
                     let Some(inspector) = v.inspector() else {
@@ -449,7 +460,7 @@ impl Browser {
             let browser = self.clone();
             action.connect_activate(move |_, _| activate(&browser));
             // Disabled, the keys go to the page as if unbound.
-            if name.starts_with("fill-") {
+            if name.starts_with("fill-") || name.starts_with("bitwarden-") {
                 action.set_enabled(self.config.bitwarden.enabled);
             }
             self.window.add_action(&action);
@@ -497,7 +508,6 @@ impl Browser {
         self.window.add_controller(click);
     }
 
-    /// Fills the current page from Bitwarden.
     /// Selects the tab at the position `pick` returns, given the selected
     /// tab's position and the number of tabs. Positions past the last tab
     /// do nothing.
@@ -512,8 +522,9 @@ impl Browser {
         }
     }
 
+    /// Fills the current page from Bitwarden.
     fn fill(&self, what: Fill) {
-        self.with_view(|view| bitwarden::fill(&self.config.bitwarden, view, &self.toasts, what));
+        self.with_view(|view| self.vault.fill(view, what));
     }
 
     /// Loads `input`, resolved like typed text, in the current tab.
@@ -605,6 +616,9 @@ impl Browser {
         view.connect_load_changed({
             let browser = self.clone();
             move |view, event| {
+                if event == LoadEvent::Finished && browser.current_view().as_ref() == Some(view) {
+                    browser.vault.hint(view);
+                }
                 let Some(uri) = view.uri().filter(|_| event == LoadEvent::Committed) else {
                     return;
                 };

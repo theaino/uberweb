@@ -47,6 +47,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("mute", &["<Control>m"]),
     ("fill-login", &["<Control><Shift>l"]),
     ("fill-totp", &["<Control><Shift>o"]),
+    ("bitwarden-sync", &["<Control><Shift>y"]),
     ("devtools", &["F12", "<Control><Shift>i"]),
 ];
 
@@ -176,15 +177,32 @@ impl Default for Adblock {
 pub struct Bitwarden {
     /// Off by default: the fill actions do nothing until it is turned on.
     pub enabled: bool,
-    /// The rbw executable: a name looked up in `PATH`, or a path.
+    /// The bw executable: a name looked up in `PATH`, or a path.
     pub command: String,
+    /// Tells in a toast when a page's login form has a login in the vault.
+    pub hint: bool,
+    /// The account to log in to; asked when `None`.
+    pub email: Option<String>,
+    /// The server to log in to, for others than bitwarden.com; bw's
+    /// setting when `None`.
+    pub server: Option<String>,
+    /// Whether the login picker's switch to add the site to the picked
+    /// login starts on.
+    pub add_site: bool,
+    /// Minutes between background syncs while unlocked; 0 for none.
+    pub sync_minutes: u32,
 }
 
 impl Default for Bitwarden {
     fn default() -> Self {
         Self {
             enabled: false,
-            command: "rbw".to_owned(),
+            command: "bw".to_owned(),
+            hint: true,
+            email: None,
+            server: None,
+            add_site: true,
+            sync_minutes: 0,
         }
     }
 }
@@ -695,7 +713,9 @@ fn parse_adblock(node: &KdlNode, adblock: &mut Adblock) -> Result<(), Error> {
     Ok(())
 }
 
-/// `bitwarden { enabled #true|#false; command "<rbw>" }`.
+/// `bitwarden { enabled #true|#false; command "<bw>"; hint #true|#false;
+/// email "<address>"; server "<url>"; add-site #true|#false;
+/// sync-minutes <n> }`.
 /// Settings that aren't given keep their defaults.
 fn parse_bitwarden(node: &KdlNode, bitwarden: &mut Bitwarden) -> Result<(), Error> {
     let mut seen = HashSet::new();
@@ -708,6 +728,34 @@ fn parse_bitwarden(node: &KdlNode, bitwarden: &mut Bitwarden) -> Result<(), Erro
         match name {
             "enabled" => {
                 bitwarden.enabled = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "hint" => {
+                bitwarden.hint = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "add-site" => {
+                bitwarden.add_site = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "sync-minutes" => {
+                // Capped so the seconds fit a u32.
+                bitwarden.sync_minutes = single_value(child, "a whole number of minutes", |v| {
+                    v.as_integer()
+                        .and_then(|i| u32::try_from(i).ok())
+                        .filter(|&m| m <= 1_000_000)
+                })?;
+            }
+            "email" => {
+                let email = single_string(child)?;
+                if !email.contains('@') {
+                    return Err(error(offset, "`email` must be an email address"));
+                }
+                bitwarden.email = Some(email);
+            }
+            "server" => {
+                let server = single_string(child)?;
+                if !server.starts_with("https://") && !server.starts_with("http://") {
+                    return Err(error(offset, "`server` must be an http(s) URL"));
+                }
+                bitwarden.server = Some(server);
             }
             "command" => {
                 let command = single_string(child)?;
@@ -722,7 +770,9 @@ fn parse_bitwarden(node: &KdlNode, bitwarden: &mut Bitwarden) -> Result<(), Erro
             _ => {
                 return Err(error(
                     offset,
-                    format!("unknown `bitwarden` setting `{name}`; known: enabled, command"),
+                    format!(
+                        "unknown `bitwarden` setting `{name}`; known: enabled, command, hint, email, server, add-site, sync-minutes"
+                    ),
                 ));
             }
         }
@@ -1054,19 +1104,33 @@ mod tests {
     fn reads_bitwarden() {
         assert_eq!(parse("").ok().unwrap().bitwarden, Bitwarden::default());
         assert!(!Bitwarden::default().enabled);
-        let config = parse("bitwarden { enabled #true; command \"/bin/rbw\" }")
-            .ok()
-            .unwrap();
+        let config = parse(
+            "bitwarden { enabled #true; command \"/bin/bw\"; hint #false\n\
+             email \"me@example.com\"; server \"https://vault.bitwarden.eu\"\n\
+             add-site #false; sync-minutes 30 }",
+        )
+        .ok()
+        .unwrap();
         assert_eq!(
             config.bitwarden,
             Bitwarden {
                 enabled: true,
-                command: "/bin/rbw".to_owned(),
+                command: "/bin/bw".to_owned(),
+                hint: false,
+                email: Some("me@example.com".to_owned()),
+                server: Some("https://vault.bitwarden.eu".to_owned()),
+                add_site: false,
+                sync_minutes: 30,
             }
         );
         assert!(message("bitwarden { enabled \"yes\" }").contains("#true"));
+        assert!(message("bitwarden { hint 1 }").contains("#true"));
+        assert!(message("bitwarden { add-site 1 }").contains("#true"));
+        assert!(message("bitwarden { sync-minutes -5 }").contains("minutes"));
+        assert!(message("bitwarden { email \"me\" }").contains("email address"));
+        assert!(message("bitwarden { server \"bitwarden.eu\" }").contains("URL"));
         assert!(message("bitwarden { command \"\" }").contains("empty"));
-        assert!(message("bitwarden { email \"a@b\" }").contains("unknown"));
+        assert!(message("bitwarden { user \"a@b\" }").contains("unknown"));
         assert!(message("bitwarden #true").contains("block"));
     }
 

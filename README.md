@@ -45,7 +45,7 @@ programs.uberweb = {
     scroll-zoom = false; # off; a string sets the modifiers
     find.match = { background = "#ffe14d"; text = "#000000"; };
     adblock.lists = [ "https://easylist.to/easylist/easylist.txt" ./my-filters.txt ];
-    bitwarden = { enabled = true; command = lib.getExe pkgs.rbw; };
+    bitwarden = { enabled = true; command = lib.getExe pkgs.bitwarden-cli; };
     permissions."meet.jit.si" = { camera = "allow"; microphone = "allow"; };
     keys = { stop = [ "Escape" ]; mute = [ ]; }; # [ ] unbinds
   };
@@ -70,14 +70,23 @@ programs.uberweb = {
   which `cargo build` and the flake build next to the browser; without it,
   only WebKit's content blocker blocks.
 - Logins and 2FA codes can be filled from Bitwarden, through
-  [rbw](https://github.com/doy/rbw), once `bitwarden { enabled #true }` is
-  set: `fill-login` (Ctrl+Shift+L) fills the site's username and password,
+  [bw](https://bitwarden.com/help/cli/), the official CLI, once
+  `bitwarden { enabled #true }` is set:
+  `fill-login` (Ctrl+Shift+L) fills the site's username and password,
   `fill-totp` (Ctrl+Shift+O) its 2FA code, or copies it when no field fits.
-  With several logins for a site, a list asks which. A login is offered on
-  its URIs' hosts and their subdomains, with the same scheme; only the top
-  frame is filled. rbw needs setting up first (`rbw config set email ...`,
-  `rbw login`), with a graphical pinentry, as it asks for the master
-  password through it.
+  The first fill asks for the master password, and logs bw in if it isn't
+  (`email` and `server` can be set; two-step login and new-device codes are
+  asked for); the vault then stays unlocked until uberweb quits (a valid
+  `BW_SESSION` is used instead), in a `bw serve` uberweb runs on a socket
+  only you can reach, so fills don't wait for bw to start. With
+  several logins for a site, a list asks which; with none, a searchable list
+  of every login does, with a switch to add the site to the picked entry's
+  website addresses in Bitwarden (`add-site` sets whether it starts on).
+  The vault syncs when unlocked, with `bitwarden-sync` (Ctrl+Shift+Y, or the
+  header bar button), and every `sync-minutes` if set. A login is offered on its URIs' hosts and their
+  subdomains, with the same scheme; only the top frame is filled. While the
+  vault is unlocked, a toast tells when a page's login form, or 2FA code
+  field, can be filled (`hint #false` turns this off).
 - Visited pages are kept in `~/.local/share/uberweb/history.tsv` and
   suggested while typing in the address bar (Up/Down to pick, Enter to open).
   The best match whose address starts with what was typed is filled in

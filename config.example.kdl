@@ -84,16 +84,34 @@ adblock {
     update-days 4
 }
 
-// Filling logins from Bitwarden, through rbw (the unofficial Bitwarden CLI),
-// which must be set up first: `rbw config set email ...`, and a graphical
-// pinentry, as rbw asks for the master password through it. `fill-login`
-// fills the current site's username and password, `fill-totp` its 2FA code;
-// with several logins for the site, a list asks which.
+// Filling logins from Bitwarden, through bw (the official Bitwarden CLI).
+// The first fill asks for the master password, and logs bw in if it isn't
+// (asking for two-step login codes too), then keeps the vault unlocked
+// until uberweb quits.
+// `fill-login` fills the current site's username and password, `fill-totp`
+// its 2FA code; with several logins for the site, a list asks which. With
+// none, the list has every login, and the one picked gets the site added to
+// its website addresses in Bitwarden.
 bitwarden {
     // Off until set to #true.
     enabled #false
-    // The rbw executable: a name looked up in PATH, or a path.
-    command "rbw"
+    // The bw executable: a name looked up in PATH, or a path.
+    command "bw"
+    // While the vault is unlocked, a toast tells when a page's login form,
+    // or 2FA code field, can be filled.
+    hint #true
+
+    // The account to log in to; asked for when not set.
+    // email "me@example.com"
+    // The server to log in to, if not bitwarden.com, like
+    // "https://vault.bitwarden.eu" or a self-hosted one; bw's when not set.
+    // server "https://vault.bitwarden.eu"
+    // When the site has no login, the list of logins has a switch to add
+    // the site to the one picked; whether it starts on.
+    add-site #true
+    // Minutes between syncs while the vault is unlocked; 0 for none. It is
+    // also synced when unlocked, and by `bitwarden-sync`.
+    sync-minutes 0
 }
 
 // Answers to site requests, by host. A permission is "allow" or "deny";
@@ -140,6 +158,8 @@ keys {
     mute "<Control>m"
     fill-login "<Control><Shift>l"
     fill-totp "<Control><Shift>o"
+    // Syncs the Bitwarden vault, as the button in the header bar does.
+    bitwarden-sync "<Control><Shift>y"
     // Opens or closes the Web Inspector. Inspect Element in the context
     // menu opens it too.
     devtools "F12" "<Control><Shift>i"

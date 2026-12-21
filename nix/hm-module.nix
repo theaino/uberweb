@@ -88,7 +88,12 @@ let
         b = s.bitwarden;
         children =
           opt b.enabled (v: node "enabled" { args = [ v ]; })
-          ++ opt b.command (v: node "command" { args = [ v ]; });
+          ++ opt b.command (v: node "command" { args = [ v ]; })
+          ++ opt b.hint (v: node "hint" { args = [ v ]; })
+          ++ opt b.email (v: node "email" { args = [ v ]; })
+          ++ opt b.server (v: node "server" { args = [ v ]; })
+          ++ opt b.add-site (v: node "add-site" { args = [ v ]; })
+          ++ opt b.sync-minutes (v: node "sync-minutes" { args = [ v ]; });
       in
       lib.optional (children != [ ]) (node "bitwarden" { inherit children; })
     )
@@ -171,10 +176,18 @@ in
         update-days = nullOr types.ints.positive "Days after which lists from the web are downloaded again.";
       };
       bitwarden = {
-        enabled = nullOr types.bool "Whether `fill-login` and `fill-totp` fill from Bitwarden, through rbw.";
+        enabled = nullOr types.bool "Whether `fill-login` and `fill-totp` fill from Bitwarden, through bw.";
         command = nullOr (types.either types.str types.path) ''
-          The rbw executable: a name looked up in `PATH`, or a path, like
-          `lib.getExe pkgs.rbw`.
+          The bw executable: a name looked up in `PATH`, or a path, like
+          `lib.getExe pkgs.bitwarden-cli`.
+        '';
+        hint = nullOr types.bool "Whether a toast tells when a page's login form or 2FA code field can be filled from the unlocked vault.";
+        email = nullOr types.str "The Bitwarden account to log in to; asked for when not set.";
+        add-site = nullOr types.bool "Whether the login picker's switch to add the site to the picked login starts on.";
+        sync-minutes = nullOr types.ints.unsigned "Minutes between syncs while the vault is unlocked; 0 for none.";
+        server = nullOr types.str ''
+          The server to log in to when not bitwarden.com, like
+          `https://vault.bitwarden.eu` or a self-hosted one.
         '';
       };
       permissions = mkOption {

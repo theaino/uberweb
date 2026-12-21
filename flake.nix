@@ -42,8 +42,30 @@
           nativeBuildInputs = with pkgs; [
             pkg-config
             wrapGAppsHook4
+            copyDesktopItems
           ];
           buildInputs = buildInputsFor pkgs;
+          # Named after the application id, so desktops match windows to it.
+          desktopItems = [
+            (pkgs.makeDesktopItem {
+              name = "dev.uberweb.Uberweb";
+              desktopName = "uberweb";
+              genericName = "Web Browser";
+              exec = "uberweb %U";
+              icon = "web-browser";
+              categories = [
+                "Network"
+                "WebBrowser"
+              ];
+              mimeTypes = [
+                "text/html"
+                "application/xhtml+xml"
+                "x-scheme-handler/http"
+                "x-scheme-handler/https"
+              ];
+              startupWMClass = "dev.uberweb.Uberweb";
+            })
+          ];
           # The web process extension, where uberweb looks for it: in
           # lib/uberweb beside bin, apart from other libraries, as WebKit
           # loads every library in that folder.
@@ -51,8 +73,21 @@
             mkdir -p $out/lib/uberweb
             mv $out/lib/libuberweb_webext.so $out/lib/uberweb/
           '';
+          meta = {
+            description = "A minimal web browser configured by one KDL file";
+            license = pkgs.lib.licenses.asl20;
+            mainProgram = "uberweb";
+            platforms = systems;
+          };
         };
       });
+
+      overlays.default = final: _prev: {
+        uberweb = self.packages.${final.stdenv.hostPlatform.system}.default;
+      };
+
+      # programs.uberweb: installs uberweb and writes config.kdl from Nix.
+      homeModules.default = import ./nix/hm-module.nix self;
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
@@ -76,6 +111,6 @@
         };
       });
 
-      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };
 }

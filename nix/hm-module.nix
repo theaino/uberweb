@@ -1,0 +1,230 @@
+# Home Manager module: installs uberweb and writes its config.kdl from Nix.
+#
+# Options mirror config.example.kdl, under the same names. Every setting
+# defaults to null, which leaves it out of the file so uberweb's built-in
+# default applies.
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  inherit (lib) mkOption types;
+  cfg = config.programs.uberweb;
+
+  # KDL v2 rendering.
+  # Paths are copied to the store, so a filter list can be ./my-filters.txt.
+  str =
+    s:
+    let
+      text = if builtins.isPath s then "${s}" else toString s;
+    in
+    "\"${lib.escape [ "\\" "\"" ] (lib.replaceStrings [ "\n" "\t" ] [ "\\n" "\\t" ] text)}\"";
+  value =
+    v:
+    if builtins.isBool v then
+      (if v then "#true" else "#false")
+    else if builtins.isInt v || builtins.isFloat v then
+      toString v
+    else
+      str v;
+  indent = lib.concatMapStrings (line: "    ${line}\n");
+  # A node: `name arg... key=value... { children }`.
+  node =
+    name:
+    {
+      args ? [ ],
+      props ? { },
+      children ? null,
+    }:
+    lib.concatStringsSep " " (
+      [ name ] ++ map value args ++ lib.mapAttrsToList (k: v: "${k}=${value v}") props
+    )
+    + (
+      if children == null then
+        "\n"
+      else
+        " {\n${indent (lib.splitString "\n" (lib.removeSuffix "\n" (lib.concatStrings children)))}}\n"
+    );
+  # Leaves a setting out when it is null.
+  opt = v: f: lib.optional (v != null) (f v);
+
+  s = cfg.settings;
+  colors = c: lib.filterAttrs (_: v: v != null) { inherit (c) background text; };
+  rendered = lib.concatStrings (
+    opt s.homepage (v: node "homepage" { args = [ v ]; })
+    ++ opt s.search (v: node "search" { args = [ v ]; })
+    ++ opt s.zoom (v: node "zoom" { args = [ v ]; })
+    ++ opt s.ephemeral (v: node "ephemeral" { args = [ v ]; })
+    ++ opt s.history-limit (v: node "history-limit" { args = [ v ]; })
+    ++ opt s.scroll-zoom (v: node "scroll-zoom" { args = lib.optional (v != false) v; })
+    ++ opt s.select-on-focus (v: node "select-on-focus" { args = v; })
+    ++ lib.optional (s.find.match != null || s.find.current != null) (
+      node "find" {
+        children =
+          opt s.find.match (c: node "match" { props = colors c; })
+          ++ opt s.find.current (c: node "current" { props = colors c; });
+      }
+    )
+    ++ opt s.cookies (v: node "cookies" { args = [ v ]; })
+    ++ opt s.downloads (v: node "downloads" { args = [ v ]; })
+    ++ (
+      let
+        a = s.adblock;
+        children =
+          opt a.enabled (v: node "enabled" { args = [ v ]; })
+          ++ opt a.lists (v: node "lists" { children = map (l: str l + "\n") v; })
+          ++ opt a.allow (v: node "allow" { children = map (h: str h + "\n") v; })
+          ++ opt a.update-days (v: node "update-days" { args = [ v ]; });
+      in
+      lib.optional (children != [ ]) (node "adblock" { inherit children; })
+    )
+    ++ lib.optional (s.permissions != { }) (
+      node "permissions" {
+        children = lib.mapAttrsToList (
+          host: answers: node (str host) { props = lib.filterAttrs (_: v: v != null) answers; }
+        ) s.permissions;
+      }
+    )
+    ++ lib.optional (s.keys != { }) (
+      node "keys" { children = lib.mapAttrsToList (action: keys: node action { args = keys; }) s.keys; }
+    )
+  );
+
+  nullOr =
+    t: description:
+    mkOption {
+      type = types.nullOr t;
+      default = null;
+      inherit description;
+    };
+  colorsType = types.submodule {
+    options = {
+      background = nullOr types.str "Background color, in CSS syntax.";
+      text = nullOr types.str "Text color, in CSS syntax.";
+    };
+  };
+  answer = types.enum [
+    "allow"
+    "deny"
+  ];
+in
+{
+  options.programs.uberweb = {
+    enable = lib.mkEnableOption "uberweb, a minimal WebKitGTK browser";
+
+    package = mkOption {
+      type = types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "uberweb.packages.\${system}.default";
+      description = "The uberweb package to install.";
+    };
+
+    settings = {
+      homepage = nullOr types.str "Opened at startup when no URL is given, and in new tabs.";
+      search = nullOr types.str "Search URL for address-bar text that isn't a URL; `{}` becomes the search terms.";
+      zoom = nullOr types.number "Page zoom for new tabs; 1.0 is 100%.";
+      ephemeral = nullOr types.bool "Keep cookies, site storage, cache and history only until the browser closes.";
+      history-limit = nullOr types.ints.unsigned "Most visited pages kept for address-bar suggestions; 0 keeps no history.";
+      scroll-zoom = nullOr (types.either (types.enum [ false ]) types.str) ''
+        Modifiers that make scrolling zoom, in GTK syntax like `"<Control><Shift>"`;
+        `false` turns it off.
+      '';
+      select-on-focus = nullOr (types.listOf (
+        types.enum [
+          "address"
+          "find"
+        ]
+      )) "Text fields that select all their text when focused; `[ ]` turns it off.";
+      find = {
+        match = nullOr colorsType "Highlight of every find-in-page match.";
+        current = nullOr colorsType "Highlight of the match Next and Previous are at.";
+      };
+      cookies = nullOr (types.enum [
+        "always"
+        "no-third-party"
+        "never"
+      ]) "Which cookies sites may set.";
+      downloads = nullOr types.str "Folder downloads are saved to: an absolute path, or one starting with `~/`.";
+      adblock = {
+        enabled = nullOr types.bool "Whether to block ads and trackers.";
+        lists = nullOr (types.listOf (types.either types.str types.path)) ''
+          Filter lists: http(s) URLs, absolute paths or paths starting with `~/`.
+          Nix paths and derivations work too. Setting this replaces the default lists.
+        '';
+        allow = nullOr (types.listOf types.str) "Sites where nothing is blocked, subdomains included.";
+        update-days = nullOr types.ints.positive "Days after which lists from the web are downloaded again.";
+      };
+      permissions = mkOption {
+        type = types.attrsOf (
+          types.submodule {
+            options = lib.genAttrs [
+              "camera"
+              "microphone"
+              "screen"
+              "location"
+              "notifications"
+            ] (p: nullOr answer "Answer to ${p} requests from this host.");
+          }
+        );
+        default = { };
+        example = {
+          "meet.jit.si" = {
+            camera = "allow";
+            microphone = "allow";
+          };
+        };
+        description = "Answers to site permission requests, by host. Unanswered requests are asked each time.";
+      };
+      keys = mkOption {
+        type = types.attrsOf (types.listOf types.str);
+        default = { };
+        example = {
+          back = [
+            "<Alt>Left"
+            "Button8"
+          ];
+          stop = [ "Escape" ];
+          mute = [ ];
+        };
+        description = ''
+          Bindings by action, as GTK accelerators or `"<modifiers>Button<n>"`.
+          Unlisted actions keep their defaults; `[ ]` unbinds one. See
+          config.example.kdl for the actions.
+        '';
+      };
+    };
+
+    extraConfig = mkOption {
+      type = types.lines;
+      default = "";
+      description = "KDL appended to the generated config.kdl.";
+    };
+
+    defaultBrowser = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Whether to make uberweb the default browser for web links and HTML files.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    home.packages = [ cfg.package ];
+
+    xdg.configFile."uberweb/config.kdl" = lib.mkIf (rendered != "" || cfg.extraConfig != "") {
+      text = rendered + cfg.extraConfig;
+    };
+
+    xdg.mimeApps = lib.mkIf cfg.defaultBrowser {
+      enable = true;
+      defaultApplications = lib.genAttrs [
+        "x-scheme-handler/http"
+        "x-scheme-handler/https"
+        "text/html"
+        "application/xhtml+xml"
+      ] (_: "dev.uberweb.Uberweb.desktop");
+    };
+  };
+}

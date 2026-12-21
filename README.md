@@ -21,6 +21,39 @@ or the path given with `--config`. Without a file, built-in defaults apply; a
 file with errors stops the browser with the line and column of the problem.
 [config.example.kdl](config.example.kdl) lists every setting with its default.
 
+## Nix
+
+`nix run github:theaino/uberweb` runs it; `packages.default` and
+`overlays.default` (as `pkgs.uberweb`) install it with a desktop entry.
+
+The Home Manager module installs it and writes `config.kdl` from Nix. Its
+settings have the config's names; ones left unset keep the built-in default.
+
+```nix
+# flake inputs
+uberweb.url = "github:theaino/uberweb";
+uberweb.inputs.nixpkgs.follows = "nixpkgs";
+
+# home-manager config
+imports = [ inputs.uberweb.homeModules.default ];
+programs.uberweb = {
+  enable = true;
+  defaultBrowser = true; # http(s) links and HTML files
+  settings = {
+    homepage = "https://start.duckduckgo.com";
+    zoom = 1.25;
+    scroll-zoom = false; # off; a string sets the modifiers
+    find.match = { background = "#ffe14d"; text = "#000000"; };
+    adblock.lists = [ "https://easylist.to/easylist/easylist.txt" ./my-filters.txt ];
+    permissions."meet.jit.si" = { camera = "allow"; microphone = "allow"; };
+    keys = { stop = [ "Escape" ]; mute = [ ]; }; # [ ] unbinds
+  };
+  extraConfig = ''
+    // raw KDL, appended
+  '';
+};
+```
+
 ## Browsing
 
 - Cookies, site storage and the cache persist (unless `ephemeral #true`);

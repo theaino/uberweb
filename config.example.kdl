@@ -1,0 +1,65 @@
+// uberweb configuration: copy to ~/.config/uberweb/config.kdl.
+// Every setting is optional; the values below are the defaults.
+
+// Opened at startup when no URL is given, and in new tabs.
+homepage "https://example.com"
+
+// Where address-bar text that isn't a URL goes. `{}` becomes the search terms.
+search "https://duckduckgo.com/?q={}"
+
+// Page zoom for new tabs; 1.0 is 100%. zoom-reset returns to this.
+zoom 1.0
+
+// #true keeps cookies, site storage, cache and history only until the
+// browser closes. Otherwise they are kept in ~/.local/share/uberweb and
+// ~/.cache/uberweb.
+ephemeral #false
+
+// Modifiers that make scrolling zoom, in GTK syntax like "<Control><Shift>".
+// `scroll-zoom` without a value turns it off.
+scroll-zoom "<Control>"
+
+// Text fields that select all their text when focused, by click or key:
+// "address" and "find". `select-on-focus` without a value turns it off.
+select-on-focus "address" "find"
+
+// Find-in-page highlights: every match, and the one Next/Previous is at.
+// Any CSS color works; pick a text color that reads well on the background.
+find {
+    match background="#ffe14d" text="#000000"
+    current background="#c2410c" text="#ffffff"
+}
+
+// Which cookies sites may set: "always", "no-third-party" or "never".
+cookies "no-third-party"
+
+// Folder downloads are saved to. Defaults to the XDG download folder.
+// downloads "~/Downloads"
+
+// Answers to site requests, by host. A permission is "allow" or "deny";
+// requests not answered here are asked each time. Permissions: camera,
+// microphone, screen, location, notifications.
+permissions {
+    // "meet.jit.si" camera="allow" microphone="allow"
+    // "www.openstreetmap.org" location="allow"
+}
+
+// Key bindings in GTK accelerator syntax. Unlisted actions keep their
+// defaults; an action listed with no keys is unbound, e.g. `close-tab`.
+keys {
+    back "<Alt>Left"
+    forward "<Alt>Right"
+    reload "F5" "<Control>r"
+    stop
+    new-tab "<Control>t"
+    close-tab "<Control>w"
+    focus-address "<Control>l" "F6"
+    print "<Control>p"
+    find "<Control>f"
+    find-next "<Control>g"
+    find-previous "<Control><Shift>g"
+    zoom-in "<Control>plus" "<Control>equal"
+    zoom-out "<Control>minus"
+    zoom-reset "<Control>0"
+    mute "<Control>m"
+}

@@ -1,0 +1,874 @@
+//! The browser window: a header bar with navigation controls and an address
+//! entry, a tab bar, one WebKit view per tab, and a find bar.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use webkit6::{
+    LoadEvent, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
+    ResponsePolicyDecision, gdk, gio, glib, gtk, prelude::*,
+};
+
+use crate::completion::Completion;
+use crate::config::{self, Config};
+use crate::history::History;
+use crate::{address, web};
+
+/// What a window action does when triggered.
+type Activate = fn(&Rc<Browser>);
+
+/// Zoom steps for zoom-in and zoom-out.
+const ZOOM_LEVELS: &[f64] = &[
+    0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.2, 1.33, 1.5, 1.7, 2.0, 2.4, 3.0, 4.0, 5.0,
+];
+
+/// Find in page. Run in its own script world, so pages can't interfere.
+const FIND_JS: &str = include_str!("find.js");
+const FIND_WORLD: &str = "uberweb";
+/// find.js stops counting matches here (its `MAX`).
+const FIND_MAX: u32 = 1000;
+
+struct Browser {
+    config: Rc<Config>,
+    session: webkit6::NetworkSession,
+    settings: webkit6::Settings,
+    /// Shared by all tabs; holds the find highlight colors.
+    content: webkit6::UserContentManager,
+    history: Rc<RefCell<History>>,
+    window: adw::ApplicationWindow,
+    toolbar: adw::ToolbarView,
+    tabs: adw::TabView,
+    address: gtk::Entry,
+    completion: Rc<Completion>,
+    reload: gtk::Button,
+    back: gio::SimpleAction,
+    forward: gio::SimpleAction,
+    find_bar: gtk::SearchBar,
+    find_entry: gtk::SearchEntry,
+    find_status: gtk::Label,
+    /// The view the find bar is searching, so its highlights can be cleared
+    /// after switching tabs.
+    find_view: RefCell<Option<webkit6::WebView>>,
+    /// Counts find requests, so late results of old ones are ignored.
+    find_generation: Cell<u64>,
+    /// Shows the current tab's zoom while it isn't the configured one;
+    /// clicking it resets the zoom.
+    zoom_button: gtk::Button,
+    /// Mutes the current tab; shown while it plays audio or is muted.
+    audio_button: gtk::Button,
+    address_buttons: gtk::Box,
+    /// Pads the address text so it stops before the buttons.
+    address_css: gtk::CssProvider,
+    /// The padding `address_css` has, to reload it only when it changes.
+    address_padding: Cell<i32>,
+}
+
+/// Opens a browser window with one tab per URI.
+pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
+    let session = web::session(&config);
+    let history = Rc::new(RefCell::new(History::open(
+        (!config.ephemeral).then(|| config::data_dir().join("history.tsv")),
+    )));
+
+    let tabs = adw::TabView::new();
+    let address = gtk::Entry::builder()
+        .hexpand(true)
+        .input_purpose(gtk::InputPurpose::Url)
+        .placeholder_text("Search or enter address")
+        .build();
+
+    let reload = button("view-refresh-symbolic", "win.reload", "Reload");
+    address.add_css_class("address");
+
+    // The zoom and mute buttons sit inside the address entry, so it keeps
+    // its place and size when they appear.
+    let audio_button = button("audio-volume-high-symbolic", "win.mute", "Mute Tab");
+    audio_button.add_css_class("address-button");
+    let zoom_button = gtk::Button::builder()
+        .action_name("win.zoom-reset")
+        .tooltip_text("Reset Zoom")
+        .css_classes(["address-button", "zoom-pill"])
+        .build();
+    let address_buttons = gtk::Box::builder()
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .margin_end(4)
+        .spacing(2)
+        .build();
+    for b in [&zoom_button, &audio_button] {
+        b.set_focus_on_click(false);
+        b.set_focusable(false);
+    }
+    address_buttons.append(&zoom_button);
+    address_buttons.append(&audio_button);
+    let address_box = gtk::Overlay::builder()
+        .child(&address)
+        .hexpand(true)
+        .build();
+    address_box.add_overlay(&address_buttons);
+
+    let header = adw::HeaderBar::builder().title_widget(&address_box).build();
+    header.pack_start(&button("go-previous-symbolic", "win.back", "Back"));
+    header.pack_start(&button("go-next-symbolic", "win.forward", "Forward"));
+    header.pack_start(&reload);
+    header.pack_end(&button("tab-new-symbolic", "win.new-tab", "New Tab"));
+
+    let find_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Find in page")
+        .build();
+    let find_status = gtk::Label::new(None);
+    find_status.add_css_class("dim-label");
+    // A fixed width, so the find entry doesn't move as the count changes.
+    find_status.set_width_chars(12);
+    find_status.set_xalign(0.0);
+    let find_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    find_box.append(&find_entry);
+    find_box.append(&button(
+        "go-up-symbolic",
+        "win.find-previous",
+        "Previous Match",
+    ));
+    find_box.append(&button("go-down-symbolic", "win.find-next", "Next Match"));
+    find_box.append(&find_status);
+    let find_bar = gtk::SearchBar::builder()
+        .child(&find_box)
+        .show_close_button(true)
+        .build();
+    find_bar.connect_entry(&find_entry);
+
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&tabs));
+    let css = gtk::CssProvider::new();
+    css.load_from_data(
+        ".address-button { min-height: 24px; min-width: 24px; padding: 0 4px; }
+         .zoom-pill { border-radius: 999px; padding: 0 8px; }",
+    );
+    gtk::style_context_add_provider_for_display(
+        &WidgetExt::display(&toasts),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let address_css = gtk::CssProvider::new();
+    gtk::style_context_add_provider_for_display(
+        &WidgetExt::display(&toasts),
+        &address_css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.add_top_bar(&adw::TabBar::builder().view(&tabs).build());
+    toolbar.add_bottom_bar(&find_bar);
+    toolbar.set_content(Some(&toasts));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("uberweb")
+        .default_width(1280)
+        .default_height(800)
+        .content(&toolbar)
+        .build();
+
+    web::handle_downloads(&session, config.downloads.clone(), &toasts);
+
+    let browser = Rc::new_cyclic(|weak: &std::rc::Weak<Browser>| Browser {
+        completion: Completion::attach(&address, history.clone(), {
+            let weak = weak.clone();
+            move |uri| {
+                if let Some(browser) = weak.upgrade() {
+                    browser.load(uri);
+                }
+            }
+        }),
+        config: config.clone(),
+        session,
+        settings: web::settings(),
+        content: {
+            let content = webkit6::UserContentManager::new();
+            content.add_style_sheet(&webkit6::UserStyleSheet::new(
+                &find_css(&config.find),
+                webkit6::UserContentInjectedFrames::AllFrames,
+                // At user level WebKit ignores the text `color` of highlights.
+                webkit6::UserStyleLevel::Author,
+                &[],
+                &[],
+            ));
+            // WebKit drops a script world that nothing refers to, and find.js
+            // keeps its state in its world between calls. A script for the
+            // world keeps it alive.
+            content.add_script(&webkit6::UserScript::for_world(
+                "",
+                webkit6::UserContentInjectedFrames::TopFrame,
+                webkit6::UserScriptInjectionTime::End,
+                FIND_WORLD,
+                &[],
+                &[],
+            ));
+            content
+        },
+        history,
+        window: window.clone(),
+        toolbar,
+        tabs: tabs.clone(),
+        address: address.clone(),
+        reload,
+        back: gio::SimpleAction::new("back", None),
+        forward: gio::SimpleAction::new("forward", None),
+        find_bar: find_bar.clone(),
+        find_entry: find_entry.clone(),
+        find_status,
+        find_view: RefCell::default(),
+        find_generation: Cell::default(),
+        zoom_button,
+        audio_button,
+        address_buttons,
+        address_css,
+        address_padding: Cell::new(-1),
+    });
+    browser.install_actions(app);
+
+    address.connect_activate({
+        let browser = browser.clone();
+        move |entry| {
+            let input = browser
+                .completion
+                .selected()
+                .unwrap_or_else(|| entry.text().into());
+            browser.completion.hide();
+            browser.load(&input);
+        }
+    });
+    // Leaving the address entry, or Escape in it, drops what was typed and
+    // shows the page's address again. Escape also returns to the page.
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave({
+        let browser = browser.clone();
+        move |_| browser.show_address()
+    });
+    address.add_controller(focus);
+    select_on_focus(&address, config.select_on_focus.address);
+    select_on_focus(&find_entry, config.select_on_focus.find);
+    let keys = gtk::EventControllerKey::new();
+    // After the suggestions' handler, which takes the first Escape to hide them.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let browser = browser.clone();
+        move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            browser.show_address();
+            browser.with_view(|v| {
+                v.grab_focus();
+            });
+            glib::Propagation::Stop
+        }
+    });
+    address.add_controller(keys);
+    tabs.connect_selected_page_notify({
+        let browser = browser.clone();
+        move |_| {
+            browser.find_bar.set_search_mode(false);
+            browser.sync();
+        }
+    });
+    // The audio indicator of a tab mutes and unmutes it.
+    tabs.connect_indicator_activated(|_, page| {
+        if let Ok(view) = page.child().downcast::<webkit6::WebView>() {
+            view.set_is_muted(!view.is_muted());
+        }
+    });
+    tabs.connect_n_pages_notify({
+        let window = window.clone();
+        move |tabs| {
+            if tabs.n_pages() == 0 {
+                window.close();
+            }
+        }
+    });
+
+    find_entry.connect_search_changed({
+        let browser = browser.clone();
+        move |_| browser.find()
+    });
+    find_entry.connect_activate({
+        let browser = browser.clone();
+        move |_| browser.find_step(true)
+    });
+    find_bar.connect_search_mode_enabled_notify({
+        let browser = browser.clone();
+        move |bar| {
+            if !bar.is_search_mode() {
+                browser.stop_finding();
+                browser.with_view(|v| {
+                    v.grab_focus();
+                });
+            }
+        }
+    });
+
+    for (i, uri) in uris.iter().enumerate() {
+        let view = browser.new_view();
+        browser.add_view(&view, None, i == 0);
+        view.load_uri(&address::resolve(uri, &browser.config.search));
+    }
+    window.present();
+}
+
+fn button(icon: &str, action: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        .action_name(action)
+        .tooltip_text(tooltip)
+        .build()
+}
+
+impl Browser {
+    /// Registers the `win.*` actions and binds their configured keys.
+    fn install_actions(self: &Rc<Self>, app: &adw::Application) {
+        let custom: &[(&str, Activate)] = &[
+            ("reload", |b| b.with_view(|v| v.reload())),
+            ("stop", |b| b.with_view(|v| v.stop_loading())),
+            ("new-tab", |b| {
+                let view = b.new_view();
+                b.add_view(&view, None, true);
+                view.load_uri(&address::resolve(&b.config.homepage, &b.config.search));
+                b.address.grab_focus();
+            }),
+            ("close-tab", |b| {
+                if let Some(page) = b.tabs.selected_page() {
+                    b.tabs.close_page(&page);
+                }
+            }),
+            ("focus-address", |b| {
+                b.address.grab_focus();
+            }),
+            ("print", |b| {
+                b.with_view(|v| {
+                    webkit6::PrintOperation::new(v).run_dialog(Some(&b.window));
+                })
+            }),
+            ("find", |b| {
+                b.find_bar.set_search_mode(true);
+                b.find_entry.grab_focus();
+                b.find();
+            }),
+            ("find-next", |b| b.find_step(true)),
+            ("find-previous", |b| b.find_step(false)),
+            ("zoom-in", |b| {
+                b.zoom(|z| ZOOM_LEVELS.iter().copied().find(|l| *l > z + 0.01))
+            }),
+            ("zoom-out", |b| {
+                b.zoom(|z| ZOOM_LEVELS.iter().copied().rev().find(|l| *l < z - 0.01))
+            }),
+            ("mute", |b| b.with_view(|v| v.set_is_muted(!v.is_muted()))),
+            ("zoom-reset", |b| {
+                let zoom = b.config.zoom;
+                b.zoom(|_| Some(zoom))
+            }),
+        ];
+        for &(name, activate) in custom {
+            let action = gio::SimpleAction::new(name, None);
+            let browser = self.clone();
+            action.connect_activate(move |_, _| activate(&browser));
+            self.window.add_action(&action);
+        }
+
+        let browser = self.clone();
+        self.back
+            .connect_activate(move |_, _| browser.with_view(|v| v.go_back()));
+        let browser = self.clone();
+        self.forward
+            .connect_activate(move |_, _| browser.with_view(|v| v.go_forward()));
+        self.window.add_action(&self.back);
+        self.window.add_action(&self.forward);
+
+        for (name, accels) in &self.config.keys {
+            let accels: Vec<&str> = accels.iter().map(String::as_str).collect();
+            app.set_accels_for_action(&format!("win.{name}"), &accels);
+        }
+    }
+
+    /// Loads `input`, resolved like typed text, in the current tab.
+    fn load(&self, input: &str) {
+        self.with_view(|view| {
+            view.load_uri(&address::resolve(input, &self.config.search));
+            view.grab_focus();
+        });
+    }
+
+    fn new_view(&self) -> webkit6::WebView {
+        webkit6::WebView::builder()
+            .network_session(&self.session)
+            .settings(&self.settings)
+            .user_content_manager(&self.content)
+            .zoom_level(self.config.zoom)
+            .build()
+    }
+
+    /// Puts `view` in a new tab, after `parent`'s tab or else at the end,
+    /// and keeps the tab and the header bar in step with it.
+    fn add_view(
+        self: &Rc<Self>,
+        view: &webkit6::WebView,
+        parent: Option<&adw::TabPage>,
+        select: bool,
+    ) {
+        let page = match parent {
+            Some(parent) => self.tabs.add_page(view, Some(parent)),
+            None => self.tabs.append(view),
+        };
+        page.set_title("New Tab");
+        if select {
+            self.tabs.set_selected_page(&page);
+        }
+
+        // Handlers on the view refer to its page weakly: the page holds the
+        // view, and a cycle would keep a closed tab (and its audio) alive.
+        let weak_page = page.downgrade();
+        view.connect_title_notify({
+            let browser = self.clone();
+            let page = weak_page.clone();
+            move |view| {
+                if let Some(page) = page.upgrade() {
+                    page.set_title(&tab_title(view));
+                }
+                if let (Some(uri), Some(title)) = (view.uri(), view.title()) {
+                    browser.history.borrow_mut().set_title(&uri, &title);
+                }
+                browser.sync_if_current(view);
+            }
+        });
+        view.connect_is_loading_notify({
+            let browser = self.clone();
+            let page = weak_page.clone();
+            move |view| {
+                if let Some(page) = page.upgrade() {
+                    page.set_loading(view.is_loading());
+                }
+                browser.sync_if_current(view);
+            }
+        });
+        for property in ["is-playing-audio", "is-muted"] {
+            let browser = self.clone();
+            let page = weak_page.clone();
+            view.connect_notify_local(Some(property), move |view, _| {
+                if let Some(page) = page.upgrade() {
+                    sync_audio(&page, view);
+                }
+                browser.sync_if_current(view);
+            });
+        }
+        view.connect_zoom_level_notify({
+            let browser = self.clone();
+            move |view| browser.sync_if_current(view)
+        });
+        view.connect_uri_notify({
+            let browser = self.clone();
+            move |view| browser.sync_if_current(view)
+        });
+        view.connect_estimated_load_progress_notify({
+            let browser = self.clone();
+            move |view| browser.sync_if_current(view)
+        });
+        view.connect_load_changed({
+            let browser = self.clone();
+            move |view, event| {
+                let Some(uri) = view.uri().filter(|_| event == LoadEvent::Committed) else {
+                    return;
+                };
+                if ["http:", "https:", "file:"]
+                    .iter()
+                    .any(|s| uri.starts_with(s))
+                {
+                    let title = view.title().unwrap_or_default();
+                    browser.history.borrow_mut().visit(&uri, &title);
+                }
+            }
+        });
+        if let Some(history) = view.back_forward_list() {
+            let browser = self.clone();
+            let view = view.downgrade();
+            // Not wrapped by webkit6, so connected by name.
+            history.connect_local("changed", false, move |_| {
+                if let Some(view) = view.upgrade() {
+                    browser.sync_if_current(&view);
+                }
+                None
+            });
+        }
+
+        // Links with target="_blank" and window.open() open in a new tab.
+        view.connect_create({
+            let browser = self.clone();
+            let page = weak_page.clone();
+            move |view, _| {
+                let page = page.upgrade()?;
+                let new_view = webkit6::WebView::builder()
+                    .related_view(view)
+                    .settings(&browser.settings)
+                    .user_content_manager(&browser.content)
+                    .build();
+                browser.add_view(&new_view, Some(&page), true);
+                Some(new_view.upcast())
+            }
+        });
+        // window.close() from the page closes its tab.
+        view.connect_close({
+            let tabs = self.tabs.clone();
+            let page = weak_page.clone();
+            move |_| {
+                if let Some(page) = page.upgrade() {
+                    tabs.close_page(&page);
+                }
+            }
+        });
+        view.connect_decide_policy({
+            let browser = self.clone();
+            let page = weak_page.clone();
+            move |_, decision, kind| {
+                page.upgrade()
+                    .is_some_and(|page| browser.decide_policy(&page, decision, kind))
+            }
+        });
+        view.connect_permission_request({
+            let config = self.config.clone();
+            move |view, request| web::decide_permission(&config, view, request)
+        });
+
+        // Scrolling with the `scroll-zoom` modifiers zooms. Capture phase, so the page doesn't scroll too.
+        let scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        scroll.connect_scroll({
+            let browser = self.clone();
+            move |scroll, _, dy| {
+                let held = scroll.current_event_state() & gtk::accelerator_get_default_mod_mask();
+                if browser.config.scroll_zoom != Some(held) || dy == 0.0 {
+                    return glib::Propagation::Proceed;
+                }
+                let action = if dy < 0.0 {
+                    "win.zoom-in"
+                } else {
+                    "win.zoom-out"
+                };
+                let _ = WidgetExt::activate_action(&browser.window, action, None);
+                glib::Propagation::Stop
+            }
+        });
+        view.add_controller(scroll);
+
+        // Fullscreen video hides the bars and fills the screen.
+        view.connect_enter_fullscreen({
+            let browser = self.clone();
+            move |_| {
+                browser.toolbar.set_reveal_top_bars(false);
+                browser.toolbar.set_reveal_bottom_bars(false);
+                browser.window.fullscreen();
+                false
+            }
+        });
+        view.connect_leave_fullscreen({
+            let browser = self.clone();
+            move |_| {
+                browser.toolbar.set_reveal_top_bars(true);
+                browser.toolbar.set_reveal_bottom_bars(true);
+                browser.window.unfullscreen();
+                false
+            }
+        });
+    }
+
+    /// Opens Ctrl- and middle-clicked links in a background tab, and
+    /// downloads what can't be shown.
+    fn decide_policy(
+        self: &Rc<Self>,
+        page: &adw::TabPage,
+        decision: &webkit6::PolicyDecision,
+        kind: PolicyDecisionType,
+    ) -> bool {
+        match kind {
+            PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
+                let Some(action) = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|d| d.navigation_action())
+                else {
+                    return false;
+                };
+                let modifiers = gdk::ModifierType::from_bits_truncate(action.modifiers());
+                let new_tab = action.navigation_type() == NavigationType::LinkClicked
+                    && (action.mouse_button() == 2
+                        || modifiers.contains(gdk::ModifierType::CONTROL_MASK));
+                let Some(uri) = action.request().and_then(|r| r.uri()).filter(|_| new_tab) else {
+                    return false;
+                };
+                decision.ignore();
+                let view = self.new_view();
+                self.add_view(&view, Some(page), false);
+                view.load_uri(&uri);
+                true
+            }
+            PolicyDecisionType::Response => {
+                let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
+                    return false;
+                };
+                let attachment = response
+                    .response()
+                    .and_then(|r| r.http_headers())
+                    .and_then(|h| h.content_disposition())
+                    .is_some_and(|(disposition, _)| disposition == "attachment");
+                if response.is_main_frame_main_resource()
+                    && (attachment || !response.is_mime_type_supported())
+                {
+                    decision.download();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Searches the current tab for the find bar's text.
+    fn find(self: &Rc<Self>) {
+        self.run_find("find");
+    }
+
+    /// Goes to the next or previous match, or opens the find bar.
+    fn find_step(self: &Rc<Self>, forward: bool) {
+        if !self.find_bar.is_search_mode() {
+            self.find_bar.set_search_mode(true);
+            self.find_entry.grab_focus();
+            self.run_find("find");
+        } else {
+            self.run_find(if forward { "next" } else { "previous" });
+        }
+    }
+
+    /// Runs `op` of find.js for the find bar's text in the current tab and
+    /// shows the result.
+    fn run_find(self: &Rc<Self>, op: &str) {
+        let Some(view) = self.current_view() else {
+            return;
+        };
+        let text = self.find_entry.text();
+        if text.is_empty() || self.find_view.borrow().as_ref() != Some(&view) {
+            self.stop_finding();
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.find_view.replace(Some(view.clone()));
+
+        // Results of superseded searches are dropped.
+        let generation = self.find_generation.get() + 1;
+        self.find_generation.set(generation);
+        let args = glib::VariantDict::new(None);
+        args.insert("op", op);
+        args.insert("query", text.as_str());
+        let browser = self.clone();
+        view.call_async_javascript_function(
+            FIND_JS,
+            Some(&args.end()),
+            Some(FIND_WORLD),
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                if browser.find_generation.get() != generation {
+                    return;
+                }
+                let status = result.map(|value| value.to_str().to_string());
+                let counts = status.as_deref().ok().and_then(|s| {
+                    let (current, count) = s.split_once(' ')?;
+                    Some((current.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
+                });
+                let label = match counts {
+                    Some((_, 0)) => "No matches".to_owned(),
+                    Some((current, count)) if count >= FIND_MAX => format!("{current}/{count}+"),
+                    Some((current, count)) => format!("{current}/{count}"),
+                    None => "Can't search".to_owned(),
+                };
+                browser.find_status.set_label(&label);
+                if matches!(counts, Some((_, n)) if n > 0) {
+                    browser.find_entry.remove_css_class("error");
+                } else {
+                    browser.find_entry.add_css_class("error");
+                }
+            },
+        );
+    }
+
+    /// Removes the highlights of the last search.
+    fn stop_finding(&self) {
+        self.find_generation.set(self.find_generation.get() + 1);
+        if let Some(view) = self.find_view.take() {
+            let args = glib::VariantDict::new(None);
+            args.insert("op", "clear");
+            args.insert("query", "");
+            view.call_async_javascript_function(
+                FIND_JS,
+                Some(&args.end()),
+                Some(FIND_WORLD),
+                None,
+                None::<&gio::Cancellable>,
+                |_| {},
+            );
+        }
+        self.find_status.set_label("");
+        self.find_entry.remove_css_class("error");
+    }
+
+    /// Sets the current tab's zoom to `next(current)`, if that is `Some`.
+    fn zoom(&self, next: impl FnOnce(f64) -> Option<f64>) {
+        let Some(view) = self.current_view() else {
+            return;
+        };
+        let Some(zoom) = next(view.zoom_level()) else {
+            return;
+        };
+        view.set_zoom_level(zoom);
+    }
+
+    /// Puts the current page's address in the address entry.
+    fn show_address(&self) {
+        if let Some(view) = self.current_view() {
+            self.address.set_text(&view.uri().unwrap_or_default());
+        }
+    }
+
+    fn current_view(&self) -> Option<webkit6::WebView> {
+        self.tabs.selected_page()?.child().downcast().ok()
+    }
+
+    fn with_view(&self, f: impl FnOnce(&webkit6::WebView)) {
+        if let Some(view) = self.current_view() {
+            f(&view);
+        }
+    }
+
+    fn sync_if_current(&self, view: &webkit6::WebView) {
+        if self.current_view().as_ref() == Some(view) {
+            self.sync();
+        }
+    }
+
+    /// Updates the window title, address entry and navigation buttons from
+    /// the selected tab.
+    fn sync(&self) {
+        let Some(view) = self.current_view() else {
+            return;
+        };
+        self.window
+            .set_title(Some(&format!("{} — uberweb", tab_title(&view))));
+        self.back.set_enabled(view.can_go_back());
+        self.forward.set_enabled(view.can_go_forward());
+
+        let (icon, action, tooltip) = if view.is_loading() {
+            ("process-stop-symbolic", "win.stop", "Stop")
+        } else {
+            ("view-refresh-symbolic", "win.reload", "Reload")
+        };
+        self.reload.set_icon_name(icon);
+        self.reload.set_action_name(Some(action));
+        self.reload.set_tooltip_text(Some(tooltip));
+
+        let zoom = view.zoom_level();
+        self.zoom_button.set_label(&format!("{:.0}%", zoom * 100.0));
+        self.zoom_button
+            .set_visible((zoom - self.config.zoom).abs() > 0.001);
+
+        let muted = view.is_muted();
+        self.audio_button
+            .set_visible(muted || view.is_playing_audio());
+        self.audio_button.set_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
+        self.audio_button
+            .set_tooltip_text(Some(if muted { "Unmute Tab" } else { "Mute Tab" }));
+        let padding = self
+            .address_buttons
+            .measure(gtk::Orientation::Horizontal, -1)
+            .1
+            + 8;
+        if self.address_padding.replace(padding) != padding {
+            self.address_css
+                .load_from_data(&format!("entry.address {{ padding-right: {padding}px; }}"));
+        }
+
+        // Don't overwrite what the user is typing.
+        if !self
+            .address
+            .state_flags()
+            .contains(gtk::StateFlags::FOCUS_WITHIN)
+        {
+            self.show_address();
+        }
+        let progress = view.estimated_load_progress();
+        self.address
+            .set_progress_fraction(if view.is_loading() && progress < 1.0 {
+                progress
+            } else {
+                0.0
+            });
+    }
+}
+
+/// The user style sheet that colors find matches.
+fn find_css(colors: &config::FindColors) -> String {
+    let rule = |name: &str, c: &config::Colors| {
+        format!(
+            "::highlight({name}) {{ background-color: {}; color: {}; }}\n",
+            c.background, c.text
+        )
+    };
+    rule("uberweb-match", &colors.matches) + &rule("uberweb-current", &colors.current)
+}
+
+/// Makes `field` select all its text when it gets focus (`select`), or
+/// never: GTK selects on keyboard focus but not on clicks.
+fn select_on_focus(field: &(impl IsA<gtk::Widget> + IsA<gtk::Editable>), select: bool) {
+    let focus = gtk::EventControllerFocus::new();
+    // Weak, as the field owns the controller.
+    let weak = field.downgrade();
+    focus.connect_enter(move |_| {
+        // Once GTK has handled the click or key that focused it, which
+        // places the cursor.
+        let weak = weak.clone();
+        glib::idle_add_local_once(move || {
+            let Some(field) = weak.upgrade() else {
+                return;
+            };
+            if select {
+                field.select_region(0, -1);
+            } else if field.selection_bounds() == Some((0, field.text().chars().count() as i32)) {
+                field.set_position(-1);
+            }
+        });
+    });
+    field.add_controller(focus);
+}
+
+/// Shows a speaker on tabs playing audio, and a crossed-out one on muted
+/// tabs, so they can be unmuted.
+fn sync_audio(page: &adw::TabPage, view: &webkit6::WebView) {
+    let (icon, tooltip) = if view.is_muted() {
+        (Some("audio-volume-muted-symbolic"), "Unmute Tab")
+    } else if view.is_playing_audio() {
+        (Some("audio-volume-high-symbolic"), "Mute Tab")
+    } else {
+        (None, "")
+    };
+    page.set_indicator_icon(icon.map(gio::ThemedIcon::new).as_ref());
+    page.set_indicator_tooltip(tooltip);
+    page.set_indicator_activatable(icon.is_some());
+}
+
+/// The page title, or its URI while it has none.
+fn tab_title(view: &webkit6::WebView) -> String {
+    view.title()
+        .filter(|t| !t.is_empty())
+        .or_else(|| view.uri())
+        .map_or_else(|| "New Tab".to_owned(), |t| t.to_string())
+}

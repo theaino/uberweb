@@ -1,0 +1,642 @@
+//! The single source of user settings: `$XDG_CONFIG_HOME/uberweb/config.kdl`.
+//!
+//! Every setting has a built-in default, so the file only needs the settings
+//! it changes. A file that exists but is invalid is a hard error.
+//! `config.example.kdl` in the repository lists every setting.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use kdl::{KdlDocument, KdlNode, KdlValue};
+use webkit6::{CookieAcceptPolicy, glib, gtk};
+
+/// Window actions that keys can be bound to, with their default bindings.
+/// The names are used in the config's `keys` block and as `win.<name>` actions.
+pub const ACTIONS: &[(&str, &[&str])] = &[
+    ("back", &["<Alt>Left"]),
+    ("forward", &["<Alt>Right"]),
+    ("reload", &["F5", "<Control>r"]),
+    ("new-tab", &["<Control>t"]),
+    ("close-tab", &["<Control>w"]),
+    ("focus-address", &["<Control>l", "F6"]),
+    ("stop", &[]),
+    ("print", &["<Control>p"]),
+    ("find", &["<Control>f"]),
+    ("find-next", &["<Control>g"]),
+    ("find-previous", &["<Control><Shift>g"]),
+    ("zoom-in", &["<Control>plus", "<Control>equal"]),
+    ("zoom-out", &["<Control>minus"]),
+    ("zoom-reset", &["<Control>0"]),
+    ("mute", &["<Control>m"]),
+];
+
+/// Background and text colors of a highlight, as CSS colors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Colors {
+    pub background: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindColors {
+    /// Every match.
+    pub matches: Colors,
+    /// The match that Next and Previous are at.
+    pub current: Colors,
+}
+
+impl Default for FindColors {
+    fn default() -> Self {
+        let colors = |background: &str, text: &str| Colors {
+            background: background.to_owned(),
+            text: text.to_owned(),
+        };
+        Self {
+            matches: colors("#ffe14d", "#000000"),
+            current: colors("#c2410c", "#ffffff"),
+        }
+    }
+}
+
+/// Things a site can ask for, as named in the config's `permissions` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Permission {
+    Camera,
+    Microphone,
+    Screen,
+    Location,
+    Notifications,
+}
+
+impl Permission {
+    pub const ALL: [(Self, &str); 5] = [
+        (Self::Camera, "camera"),
+        (Self::Microphone, "microphone"),
+        (Self::Screen, "screen"),
+        (Self::Location, "location"),
+        (Self::Notifications, "notifications"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(p, _)| *p == self).unwrap().1
+    }
+}
+
+const COOKIE_POLICIES: [(CookieAcceptPolicy, &str); 3] = [
+    (CookieAcceptPolicy::Always, "always"),
+    (CookieAcceptPolicy::NoThirdParty, "no-third-party"),
+    (CookieAcceptPolicy::Never, "never"),
+];
+
+/// Which text fields select all their text when focused.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SelectOnFocus {
+    pub address: bool,
+    pub find: bool,
+}
+
+/// The text fields `select-on-focus` names.
+#[derive(Clone, Copy)]
+enum Field {
+    Address,
+    Find,
+}
+
+const FIELDS: [(Field, &str); 2] = [(Field::Address, "address"), (Field::Find, "find")];
+
+#[derive(Debug)]
+pub struct Config {
+    /// Opened at startup when no URL is given, and in new tabs.
+    pub homepage: String,
+    /// Search URL; `{}` is replaced with the escaped search terms.
+    pub search: String,
+    /// Default page zoom; 1.0 is 100%.
+    pub zoom: f64,
+    /// Keep cookies, site storage, cache and history only until the browser
+    /// closes.
+    pub ephemeral: bool,
+    pub cookies: CookieAcceptPolicy,
+    /// Folder that downloads are saved to.
+    pub downloads: PathBuf,
+    /// Host -> answers to permission requests from that host. Requests
+    /// without an answer here are asked each time.
+    pub permissions: HashMap<String, HashMap<Permission, bool>>,
+    /// Modifiers that make scrolling zoom; `None` turns it off.
+    pub scroll_zoom: Option<gtk::gdk::ModifierType>,
+    /// Find-in-page highlight colors.
+    pub find: FindColors,
+    /// Text fields that select all their text when focused.
+    pub select_on_focus: SelectOnFocus,
+    /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
+    pub keys: Vec<(&'static str, Vec<String>)>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            homepage: "https://example.com".to_owned(),
+            search: "https://duckduckgo.com/?q={}".to_owned(),
+            zoom: 1.0,
+            ephemeral: false,
+            cookies: CookieAcceptPolicy::NoThirdParty,
+            downloads: glib::user_special_dir(glib::UserDirectory::Downloads)
+                .unwrap_or_else(|| glib::home_dir().join("Downloads")),
+            permissions: HashMap::new(),
+            scroll_zoom: Some(gtk::gdk::ModifierType::CONTROL_MASK),
+            find: FindColors::default(),
+            select_on_focus: SelectOnFocus {
+                address: true,
+                find: true,
+            },
+            keys: ACTIONS
+                .iter()
+                .map(|(name, accels)| (*name, accels.iter().map(|a| a.to_string()).collect()))
+                .collect(),
+        }
+    }
+}
+
+/// The config path used when `--config` isn't given.
+pub fn default_path() -> PathBuf {
+    glib::user_config_dir().join("uberweb").join("config.kdl")
+}
+
+/// Where cookies, site storage and history are kept.
+pub fn data_dir() -> PathBuf {
+    glib::user_data_dir().join("uberweb")
+}
+
+/// Where the web cache is kept.
+pub fn cache_dir() -> PathBuf {
+    glib::user_cache_dir().join("uberweb")
+}
+
+/// Loads the config from `path`, or from [`default_path`] if it is `None`.
+/// Only a missing default file falls back to the defaults.
+/// GTK must be initialized, because key bindings are validated with it.
+pub fn load(path: Option<&Path>) -> Result<Config, String> {
+    let explicit = path.is_some();
+    let path = path.map_or_else(default_path, Path::to_path_buf);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
+            return Ok(Config::default());
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    parse(&text).map_err(|e| {
+        let (line, column) = line_column(&text, e.offset);
+        format!("{}:{line}:{column}: {}", path.display(), e.message)
+    })
+}
+
+struct Error {
+    offset: usize,
+    message: String,
+}
+
+fn error(offset: usize, message: impl Into<String>) -> Error {
+    Error {
+        offset,
+        message: message.into(),
+    }
+}
+
+fn parse(text: &str) -> Result<Config, Error> {
+    let document = KdlDocument::parse(text).map_err(|e| match e.diagnostics.first() {
+        Some(d) => {
+            let mut message = d
+                .message
+                .clone()
+                .or_else(|| d.label.clone())
+                .unwrap_or_else(|| "invalid KDL".to_owned());
+            if let Some(help) = &d.help {
+                message = format!("{message} ({help})");
+            }
+            error(d.span.offset(), message)
+        }
+        None => error(0, "invalid KDL"),
+    })?;
+
+    let mut config = Config::default();
+    let mut seen = HashSet::new();
+    for node in document.nodes() {
+        let name = node.name().value();
+        if !seen.insert(name) {
+            return Err(error(
+                node.span().offset(),
+                format!("`{name}` is set twice"),
+            ));
+        }
+        match name {
+            "homepage" => config.homepage = single_string(node)?,
+            "search" => {
+                config.search = single_string(node)?;
+                if !config.search.contains("{}") {
+                    return Err(error(
+                        node.span().offset(),
+                        "`search` must contain `{}` where the search terms go",
+                    ));
+                }
+            }
+            "zoom" => {
+                config.zoom = single_value(node, "a number", |v| {
+                    v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
+                })?;
+                if !(config.zoom > 0.0 && config.zoom <= 10.0) {
+                    return Err(error(
+                        node.span().offset(),
+                        "`zoom` must be between 0 and 10",
+                    ));
+                }
+            }
+            "ephemeral" => {
+                config.ephemeral = single_value(node, "#true or #false", KdlValue::as_bool)?
+            }
+            "cookies" => {
+                let value = single_string(node)?;
+                config.cookies = one_of(node.span().offset(), &value, &COOKIE_POLICIES)?;
+            }
+            "downloads" => {
+                let value = single_string(node)?;
+                config.downloads = match value.strip_prefix("~/") {
+                    Some(rest) => glib::home_dir().join(rest),
+                    None => value.into(),
+                };
+                if !config.downloads.is_absolute() {
+                    return Err(error(
+                        node.span().offset(),
+                        "`downloads` must be an absolute path or start with ~/",
+                    ));
+                }
+            }
+            "permissions" => config.permissions = parse_permissions(node)?,
+            "scroll-zoom" => {
+                config.scroll_zoom = match strings(node)?.as_slice() {
+                    [] => None,
+                    [modifiers] => Some(parse_modifiers(node.span().offset(), modifiers)?),
+                    _ => {
+                        return Err(error(
+                            node.span().offset(),
+                            "`scroll-zoom` takes one string of modifiers, like \"<Control>\"",
+                        ));
+                    }
+                }
+            }
+            "find" => parse_find(node, &mut config.find)?,
+            "select-on-focus" => {
+                let mut fields = SelectOnFocus::default();
+                for name in strings(node)? {
+                    match one_of(node.span().offset(), &name, &FIELDS)? {
+                        Field::Address => fields.address = true,
+                        Field::Find => fields.find = true,
+                    }
+                }
+                config.select_on_focus = fields;
+            }
+            "keys" => parse_keys(node, &mut config.keys)?,
+            _ => {
+                return Err(error(
+                    node.span().offset(),
+                    format!("unknown setting `{name}`"),
+                ));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// `keys { <action> "<accelerator>"... }`. Actions that aren't listed keep
+/// their defaults; an action listed without accelerators is left unbound.
+fn parse_keys(node: &KdlNode, keys: &mut [(&'static str, Vec<String>)]) -> Result<(), Error> {
+    let children = block(node)?;
+    let mut seen = HashSet::new();
+    for binding in children.nodes() {
+        let action = binding.name().value();
+        let offset = binding.span().offset();
+        let Some((_, accels)) = keys.iter_mut().find(|(name, _)| *name == action) else {
+            let known: Vec<_> = ACTIONS.iter().map(|(name, _)| *name).collect();
+            return Err(error(
+                offset,
+                format!(
+                    "unknown action `{action}`; known actions: {}",
+                    known.join(", ")
+                ),
+            ));
+        };
+        if !seen.insert(action) {
+            return Err(error(offset, format!("`{action}` is bound twice")));
+        }
+        *accels = strings(binding)?;
+        for accel in accels.iter() {
+            if gtk::accelerator_parse(accel).is_none() {
+                return Err(error(
+                    offset,
+                    format!("invalid key `{accel}`; use GTK syntax like \"<Control><Shift>t\""),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `permissions { "<host>" <permission>=allow|deny... }`.
+fn parse_permissions(node: &KdlNode) -> Result<HashMap<String, HashMap<Permission, bool>>, Error> {
+    let children = block(node)?;
+    let mut sites = HashMap::new();
+    for site in children.nodes() {
+        let offset = site.span().offset();
+        let host = site.name().value();
+        if site.children().is_some() {
+            return Err(error(offset, format!("`{host}` doesn't take a block")));
+        }
+        let mut answers = HashMap::new();
+        for entry in site.entries() {
+            let offset = entry.span().offset();
+            let Some(name) = entry.name() else {
+                return Err(error(
+                    offset,
+                    format!("expected <permission>=\"allow\" or \"deny\" after `{host}`"),
+                ));
+            };
+            let permission = one_of(offset, name.value(), &Permission::ALL)?;
+            let answer = entry.value().as_string().unwrap_or_default();
+            let allow = one_of(offset, answer, &[(true, "allow"), (false, "deny")])?;
+            if answers.insert(permission, allow).is_some() {
+                return Err(error(
+                    offset,
+                    format!("`{}` is set twice for `{host}`", name.value()),
+                ));
+            }
+        }
+        if sites.insert(host.to_owned(), answers).is_some() {
+            return Err(error(offset, format!("`{host}` is listed twice")));
+        }
+    }
+    Ok(sites)
+}
+
+/// Modifiers alone in GTK syntax, like `<Control><Shift>`.
+fn parse_modifiers(offset: usize, text: &str) -> Result<gtk::gdk::ModifierType, Error> {
+    use gtk::gdk::ModifierType as M;
+    let bad = || {
+        error(
+            offset,
+            format!(
+                "invalid modifiers `{text}`; use GTK syntax like \"<Control>\" or \"<Control><Shift>\""
+            ),
+        )
+    };
+    let inner = text
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .ok_or_else(bad)?;
+    let mut modifiers = M::empty();
+    for name in inner.split("><") {
+        modifiers |= match name.to_lowercase().as_str() {
+            "control" | "ctrl" | "primary" => M::CONTROL_MASK,
+            "shift" => M::SHIFT_MASK,
+            "alt" => M::ALT_MASK,
+            "super" => M::SUPER_MASK,
+            "meta" => M::META_MASK,
+            _ => return Err(bad()),
+        };
+    }
+    Ok(modifiers)
+}
+
+/// `find { match background="<color>" text="<color>"; current ... }`.
+fn parse_find(node: &KdlNode, find: &mut FindColors) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for child in block(node)?.nodes() {
+        let offset = child.span().offset();
+        let name = child.name().value();
+        let colors = match name {
+            "match" => &mut find.matches,
+            "current" => &mut find.current,
+            _ => {
+                return Err(error(
+                    offset,
+                    format!("unknown `find` setting `{name}`; known: match, current"),
+                ));
+            }
+        };
+        if !seen.insert(name) {
+            return Err(error(offset, format!("`{name}` is set twice")));
+        }
+        if child.children().is_some() {
+            return Err(error(offset, format!("`{name}` doesn't take a block")));
+        }
+        for entry in child.entries() {
+            let offset = entry.span().offset();
+            let field = match entry.name().map(|n| n.value()) {
+                Some("background") => &mut colors.background,
+                Some("text") => &mut colors.text,
+                _ => {
+                    return Err(error(
+                        offset,
+                        format!("`{name}` takes background=\"<color>\" and text=\"<color>\""),
+                    ));
+                }
+            };
+            let value = entry.value().as_string().unwrap_or_default();
+            // Re-serialized, so only a valid color ends up in the style sheet.
+            let rgba = gtk::gdk::RGBA::parse(value).map_err(|_| {
+                error(
+                    offset,
+                    format!("invalid color `{value}`; use CSS syntax like \"#ffe14d\""),
+                )
+            })?;
+            *field = rgba.to_str().to_string();
+        }
+    }
+    Ok(())
+}
+
+/// The children of a node that must be a block without values.
+fn block(node: &KdlNode) -> Result<&KdlDocument, Error> {
+    let name = node.name().value();
+    if !node.entries().is_empty() {
+        return Err(error(
+            node.span().offset(),
+            format!("`{name}` takes a block, not values"),
+        ));
+    }
+    node.children().ok_or_else(|| {
+        error(
+            node.span().offset(),
+            format!("`{name}` needs a block: {name} {{ ... }}"),
+        )
+    })
+}
+
+/// Looks `value` up in a table of names; the error lists the valid ones.
+fn one_of<T: Copy>(offset: usize, value: &str, table: &[(T, &str)]) -> Result<T, Error> {
+    table
+        .iter()
+        .find(|(_, name)| *name == value)
+        .map(|(t, _)| *t)
+        .ok_or_else(|| {
+            let names: Vec<_> = table.iter().map(|(_, n)| format!("\"{n}\"")).collect();
+            error(
+                offset,
+                format!("`{value}` isn't one of {}", names.join(", ")),
+            )
+        })
+}
+
+/// Exactly one value of a kind other than string, like `zoom 1.25`.
+fn single_value<T>(
+    node: &KdlNode,
+    kind: &str,
+    get: impl Fn(&KdlValue) -> Option<T>,
+) -> Result<T, Error> {
+    let name = node.name().value();
+    let bad = || error(node.span().offset(), format!("`{name}` takes {kind}"));
+    if node.children().is_some() {
+        return Err(bad());
+    }
+    match node.entries() {
+        [entry] if entry.name().is_none() => get(entry.value()).ok_or_else(bad),
+        _ => Err(bad()),
+    }
+}
+
+/// Exactly one string value, like `homepage "https://example.com"`.
+fn single_string(node: &KdlNode) -> Result<String, Error> {
+    let mut values = strings(node)?;
+    if values.len() != 1 {
+        let name = node.name().value();
+        return Err(error(
+            node.span().offset(),
+            format!("`{name}` takes exactly one string"),
+        ));
+    }
+    Ok(values.remove(0))
+}
+
+/// Any number of string values and nothing else.
+fn strings(node: &KdlNode) -> Result<Vec<String>, Error> {
+    let name = node.name().value();
+    if node.children().is_some() {
+        return Err(error(
+            node.span().offset(),
+            format!("`{name}` doesn't take a block"),
+        ));
+    }
+    node.entries()
+        .iter()
+        .map(|entry| {
+            if entry.name().is_some() {
+                return Err(error(
+                    entry.span().offset(),
+                    format!("`{name}` doesn't take properties"),
+                ));
+            }
+            entry
+                .value()
+                .as_string()
+                .map(str::to_owned)
+                .ok_or_else(|| error(entry.span().offset(), format!("`{name}` takes strings")))
+        })
+        .collect()
+}
+
+/// 1-based line and column of a byte offset.
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset.min(text.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, column)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(text: &str) -> String {
+        parse(text).expect_err("should fail").message
+    }
+
+    #[test]
+    fn empty_file_is_defaults() {
+        let config = parse("").ok().unwrap();
+        assert_eq!(config.homepage, Config::default().homepage);
+    }
+
+    #[test]
+    fn reads_settings() {
+        let config = parse("homepage \"a.test\"\nsearch \"https://s.test/?q={}\"")
+            .ok()
+            .unwrap();
+        assert_eq!(config.homepage, "a.test");
+        assert_eq!(config.search, "https://s.test/?q={}");
+    }
+
+    #[test]
+    fn rejects_invalid_settings() {
+        assert!(message("nope \"x\"").contains("unknown setting"));
+        assert!(message("homepage \"a\"\nhomepage \"b\"").contains("twice"));
+        assert!(message("homepage 1").contains("strings"));
+        assert!(message("search \"https://s.test/\"").contains("{}"));
+        assert!(message("keys { teleport \"F1\" }").contains("unknown action"));
+        assert!(message("zoom 0").contains("between"));
+        assert!(message("ephemeral \"yes\"").contains("#true"));
+        assert!(message("cookies \"some\"").contains("no-third-party"));
+        assert!(message("downloads \"dl\"").contains("absolute"));
+        assert!(message("permissions { \"a.test\" camera=\"maybe\" }").contains("allow"));
+        assert!(message("permissions { \"a.test\" teleport=\"allow\" }").contains("camera"));
+        assert!(message("permissions { \"a.test\" \"camera\" }").contains("expected"));
+        assert!(message("scroll-zoom \"Control\"").contains("modifiers"));
+        assert!(message("select-on-focus \"tabs\"").contains("\"address\""));
+        assert!(message("scroll-zoom \"<Control>x\"").contains("modifiers"));
+        assert!(message("find { match background=\"nope\" }").contains("color"));
+        assert!(message("find { other text=\"red\" }").contains("unknown"));
+    }
+
+    #[test]
+    fn reads_web_settings() {
+        let config = parse(
+            "zoom 1.5\nephemeral #true\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
+             permissions {\n  \"a.test\" camera=\"allow\" location=\"deny\"\n}",
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(config.zoom, 1.5);
+        assert!(config.ephemeral);
+        assert_eq!(config.cookies, CookieAcceptPolicy::Never);
+        assert_eq!(config.downloads, Path::new("/tmp/dl"));
+        let site = &config.permissions["a.test"];
+        assert!(site[&Permission::Camera]);
+        assert!(!site[&Permission::Location]);
+        assert_eq!(parse("zoom 2").ok().unwrap().zoom, 2.0);
+
+        let config = parse("scroll-zoom \"<Shift><Control>\"\nfind { current background=\"red\" }")
+            .ok()
+            .unwrap();
+        assert_eq!(
+            config.scroll_zoom,
+            Some(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK)
+        );
+        assert_eq!(config.find.current.background, "rgb(255,0,0)");
+        assert_eq!(config.find.matches, FindColors::default().matches);
+        assert!(parse("scroll-zoom").ok().unwrap().scroll_zoom.is_none());
+        let config = parse("select-on-focus \"find\"").ok().unwrap();
+        assert_eq!(
+            config.select_on_focus,
+            SelectOnFocus {
+                address: false,
+                find: true
+            }
+        );
+        assert_eq!(
+            parse("select-on-focus").ok().unwrap().select_on_focus,
+            SelectOnFocus::default()
+        );
+    }
+
+    #[test]
+    fn reports_line_and_column() {
+        assert_eq!(line_column("a\nbc", 3), (2, 2));
+    }
+}

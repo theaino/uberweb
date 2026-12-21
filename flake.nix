@@ -1,0 +1,74 @@
+{
+  description = "uberweb";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      # WebKitGTK is Linux-only.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      buildInputsFor =
+        pkgs: with pkgs; [
+          webkitgtk_6_0
+          gtk4
+          libadwaita
+          libsoup_3
+          glib-networking # TLS for https pages
+          gsettings-desktop-schemas # settings read by GTK dialogs
+          # Audio and video. WebKit loads these at runtime; their setup hook
+          # puts them on GST_PLUGIN_SYSTEM_PATH_1_0.
+          gst_all_1.gstreamer
+          gst_all_1.gst-plugins-base # appsink, playback
+          gst_all_1.gst-plugins-good # autoaudiosink, VP8/VP9, Opus
+          gst_all_1.gst-plugins-bad # WebRTC, MSE, AV1
+          gst_all_1.gst-libav # H.264, AAC
+        ];
+    in
+    {
+      packages = forAllSystems (pkgs: {
+        default = pkgs.rustPlatform.buildRustPackage {
+          pname = "uberweb";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            wrapGAppsHook4
+          ];
+          buildInputs = buildInputsFor pkgs;
+        };
+      });
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = buildInputsFor pkgs;
+          packages = with pkgs; [
+            cargo
+            rustc
+            clippy
+            rustfmt
+            rust-analyzer
+          ];
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          GIO_EXTRA_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
+          # GSettings schemas, which wrapGAppsHook4 provides for the package.
+          # Without them GTK aborts when opening a file chooser, e.g. when
+          # printing to a file.
+          shellHook = ''
+            export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+          '';
+        };
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+    };
+}

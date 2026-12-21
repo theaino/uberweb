@@ -1,0 +1,12 @@
+[package]
+name = "uberweb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+webkit6 = "0.6.1"
+# Only here to enable the `v4_10` feature: webkit6 0.6.1 needs it but doesn't
+# turn it on, and fails to compile without it.
+gtk4 = { version = "0.11", features = ["v4_10"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+kdl = "6"

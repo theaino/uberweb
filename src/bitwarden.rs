@@ -430,7 +430,10 @@ impl Vault {
             };
             let site = site(&page);
             self.assign(&login.id, item, &site).await?;
-            self.toast(Some(view), &format!("Added {site} to “{}” in Bitwarden", login.name));
+            self.toast(
+                Some(view),
+                &format!("Added {site} to “{}” in Bitwarden", login.name),
+            );
         }
         if no_field && what == Fill::Login {
             return Err("no login form on this page".to_owned());

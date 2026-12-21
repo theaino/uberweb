@@ -142,8 +142,9 @@ impl History {
     }
 
     /// Up to `limit` pages whose URI or title contains every word of
-    /// `query`, best first: pages whose address starts with the query, then
-    /// the most visited, then the most recent.
+    /// `query`, best first: the shortest address that starts with the query
+    /// (or the shortest of all, if none does), then pages whose address
+    /// starts with the query, then the most visited, then the most recent.
     pub fn search(&self, query: &str, limit: usize) -> Vec<Match> {
         let query = query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
@@ -166,6 +167,17 @@ impl History {
             })
             .collect();
         found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        // The shortest of the best group (prefix matches, if there are any)
+        // goes first, so autofill completes as little as possible.
+        let prefix = found.first().is_some_and(|f| f.0.0);
+        if let Some((shortest, _)) = found
+            .iter()
+            .enumerate()
+            .take_while(|(_, f)| f.0.0 == prefix)
+            .min_by_key(|(i, f)| (f.1.len(), *i))
+        {
+            found[..=shortest].rotate_right(1);
+        }
         found
             .into_iter()
             .take(limit)
@@ -284,6 +296,40 @@ mod tests {
         );
         assert_eq!(uris(&history, "rust KDL"), ["https://docs.rs/kdl"]);
         assert!(uris(&history, " ").is_empty());
+    }
+
+    #[test]
+    fn puts_the_shortest_first() {
+        let mut history = History::default();
+        history.visit("https://example.com/a/long/page", "");
+        history.visit("https://example.com/a/long/page", "");
+        history.visit("https://example.com/b", "");
+        history.visit("https://example.com/", "");
+        history.visit("https://ex.test/example", "");
+        history.visit("https://ex.test/example", "");
+        history.visit("https://ex.test/example", "");
+        assert_eq!(
+            uris(&history, "exam"),
+            [
+                "https://example.com/",
+                "https://example.com/a/long/page",
+                "https://example.com/b",
+                "https://ex.test/example",
+            ]
+        );
+        assert_eq!(
+            uris(&history, "page long"),
+            ["https://example.com/a/long/page"]
+        );
+        // Without a prefix match, the shortest of all comes first.
+        assert_eq!(
+            uris(&history, "com"),
+            [
+                "https://example.com/",
+                "https://example.com/a/long/page",
+                "https://example.com/b",
+            ]
+        );
     }
 
     #[test]

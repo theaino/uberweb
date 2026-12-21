@@ -76,10 +76,7 @@ struct Blocker {
 /// Blocks content in every page that uses `content`, as `settings` says.
 /// Must run before the first web view is made, as it sets up the web
 /// process extension. Problems with the lists are shown as toasts.
-pub fn attach(
-    settings: &Adblock,
-    content: &webkit6::UserContentManager,
-) {
+pub fn attach(settings: &Adblock, content: &webkit6::UserContentManager) {
     if !settings.enabled || settings.lists.is_empty() {
         return;
     }

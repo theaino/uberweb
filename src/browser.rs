@@ -1493,11 +1493,10 @@ impl Browser {
             .1
             + 8;
         if self.address_padding.replace(padding) != padding {
-            self.address_css
-                .load_from_data(&format!(
-                    "entry.{} {{ padding-right: {padding}px; }}",
-                    self.address_class
-                ));
+            self.address_css.load_from_data(&format!(
+                "entry.{} {{ padding-right: {padding}px; }}",
+                self.address_class
+            ));
         }
 
         // Don't overwrite what the user is typing.

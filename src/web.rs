@@ -7,6 +7,7 @@ use adw::prelude::*;
 use webkit6::{CookiePersistentStorage, gio, glib, gtk, prelude::*};
 
 use crate::config::{self, Config, Permission};
+use crate::toasts;
 
 /// The session that every tab shares: cookies, site storage and cache.
 pub fn session(config: &Config) -> webkit6::NetworkSession {
@@ -40,46 +41,46 @@ pub fn settings() -> webkit6::Settings {
     settings
 }
 
-/// Saves downloads to the configured folder and reports them in toasts.
-pub fn handle_downloads(
-    session: &webkit6::NetworkSession,
-    folder: PathBuf,
-    toasts: &adw::ToastOverlay,
-) {
-    let toasts = toasts.clone();
+/// Saves downloads to the configured folder and reports them in toasts, in
+/// the window of the tab that started them.
+pub fn handle_downloads(session: &webkit6::NetworkSession, folder: PathBuf) {
     session.connect_download_started(move |_, download| {
+        // Downloads started by the session itself have no view.
+        let near = download.web_view().map(|v| v.upcast::<gtk::Widget>());
         download.connect_decide_destination({
             let folder = folder.clone();
-            let toasts = toasts.clone();
+            let near = near.clone();
             move |download, suggested| {
                 if let Err(e) = std::fs::create_dir_all(&folder) {
-                    toasts.add_toast(adw::Toast::new(&format!(
-                        "Can't create {}: {e}",
-                        folder.display()
-                    )));
+                    toasts::say(
+                        near.as_ref(),
+                        &format!("Can't create {}: {e}", folder.display()),
+                    );
                     download.cancel();
                     return true;
                 }
                 let path = unique_path(&folder, suggested);
                 download.set_destination(&path.to_string_lossy());
-                toasts.add_toast(adw::Toast::new(&format!(
-                    "Downloading {}",
-                    file_name(&path)
-                )));
+                toasts::say(near.as_ref(), &format!("Downloading {}", file_name(&path)));
                 true
             }
         });
         download.connect_finished({
-            let toasts = toasts.clone();
+            let near = near.clone();
             move |download| {
                 let Some(path) = download.destination().map(PathBuf::from) else {
                     return;
                 };
                 let toast = adw::Toast::builder()
                     .title(format!("Downloaded {}", file_name(&path)))
+                    .use_markup(false)
                     .button_label("Open")
                     .build();
-                let window = toasts.root().and_downcast::<gtk::Window>();
+                let window = near
+                    .as_ref()
+                    .and_then(|w| w.root())
+                    .and_downcast::<gtk::Window>()
+                    .or_else(toasts::active_window);
                 toast.connect_button_clicked(move |_| {
                     gtk::FileLauncher::new(Some(&gio::File::for_path(&path))).launch(
                         window.as_ref(),
@@ -87,15 +88,12 @@ pub fn handle_downloads(
                         |_| {},
                     );
                 });
-                toasts.add_toast(toast);
+                toasts::show(near.as_ref(), toast);
             }
         });
-        download.connect_failed({
-            let toasts = toasts.clone();
-            move |_, error| {
-                if !error.matches(webkit6::DownloadError::CancelledByUser) {
-                    toasts.add_toast(adw::Toast::new(&format!("Download failed: {error}")));
-                }
+        download.connect_failed(move |_, error| {
+            if !error.matches(webkit6::DownloadError::CancelledByUser) {
+                toasts::say(near.as_ref(), &format!("Download failed: {error}"));
             }
         });
     });

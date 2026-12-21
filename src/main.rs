@@ -7,52 +7,98 @@ mod browser;
 mod completion;
 mod config;
 mod history;
+mod toasts;
 mod web;
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use webkit6::{gio, glib, prelude::*};
 
+use browser::Shared;
+
 const USAGE: &str = "usage: uberweb [--config <path>] [<url>...]";
 
 fn main() -> glib::ExitCode {
-    let (config_path, inputs) = match parse_args(std::env::args().skip(1)) {
-        Ok(args) => args,
+    // Checked here too, so --help and usage errors are answered without
+    // reaching a running uberweb.
+    let config_given = match parse_args(std::env::args().skip(1)) {
+        Ok((config_path, _)) => config_path.is_some(),
         Err(message) => {
             eprintln!("uberweb: {message}\n{USAGE}");
             return glib::ExitCode::FAILURE;
         }
     };
 
-    // Needed before loading the config, which validates key bindings with GTK.
-    if let Err(e) = adw::init() {
+    // One process runs all windows, so they share the session, history and
+    // Bitwarden vault. A later launch hands its arguments to it and exits:
+    // without URLs it opens a new window, with URLs new tabs in the window
+    // used last.
+    let app = adw::Application::builder()
+        .application_id("dev.uberweb.Uberweb")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    if let Err(e) = app.register(None::<&gio::Cancellable>) {
         eprintln!("uberweb: {e}");
         return glib::ExitCode::FAILURE;
     }
-    let config = match config::load(config_path.as_deref()) {
-        Ok(config) => Rc::new(config),
-        Err(message) => {
-            eprintln!("uberweb: {message}");
-            return glib::ExitCode::FAILURE;
+    if app.is_remote() && config_given {
+        eprintln!("uberweb: already running, with the config it started with; --config is ignored");
+    }
+
+    // Set up by the first launch, from its config. Only the first launch
+    // gets here in its own process, so it can print its errors itself.
+    let shared: RefCell<Option<Rc<Shared>>> = RefCell::default();
+    app.connect_command_line(move |app, command_line| {
+        let args = command_line
+            .arguments()
+            .into_iter()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned());
+        let (config_path, inputs) = match parse_args(args) {
+            Ok(args) => args,
+            // Checked by the launch that got them.
+            Err(_) => return glib::ExitCode::FAILURE,
+        };
+
+        let mut shared = shared.borrow_mut();
+        let shared = match &*shared {
+            Some(shared) => shared.clone(),
+            None => match config::load(config_path.as_deref()) {
+                Ok(config) => shared.insert(Shared::new(Rc::new(config))).clone(),
+                Err(message) => {
+                    eprintln!("uberweb: {message}");
+                    return glib::ExitCode::FAILURE;
+                }
+            },
+        };
+
+        if inputs.is_empty() {
+            browser::open(app, &shared, &[shared.config().homepage.clone()]);
+        } else {
+            // Relative paths are the launching shell's, not this process's.
+            let cwd = command_line.cwd();
+            let inputs: Vec<String> = inputs
+                .into_iter()
+                .map(|input| from_dir(cwd.as_deref(), input))
+                .collect();
+            shared.open_tabs(app, &inputs);
         }
-    };
-    let inputs = if inputs.is_empty() {
-        vec![config.homepage.clone()]
-    } else {
-        inputs
-    };
+        glib::ExitCode::SUCCESS
+    });
 
-    // NON_UNIQUE: every launch opens its own window instead of handing its
-    // URLs to an already running instance.
-    let app = adw::Application::builder()
-        .application_id("dev.uberweb.Uberweb")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.connect_activate(move |app| browser::open(app, config.clone(), &inputs));
+    app.run()
+}
 
-    // The arguments are handled above; don't let GApplication parse them.
-    app.run_with_args::<&str>(&[])
+/// `input` as an absolute path when it names a file in `dir`.
+fn from_dir(dir: Option<&Path>, input: String) -> String {
+    match dir.map(|d| d.join(&input)) {
+        Some(path) if Path::new(&input).is_relative() && path.exists() => {
+            path.to_string_lossy().into_owned()
+        }
+        _ => input,
+    }
 }
 
 /// Returns the `--config` path and the URLs to open.

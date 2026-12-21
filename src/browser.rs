@@ -1,8 +1,9 @@
-//! The browser window: a header bar with navigation controls and an address
-//! entry, a tab bar, one WebKit view per tab, and a find bar.
+//! The browser windows: each has a header bar with navigation controls and
+//! an address entry, a tab bar, one WebKit view per tab, and a find bar.
+//! They share one network session, history and Bitwarden vault.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use webkit6::{
     LoadEvent, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
@@ -29,12 +30,109 @@ const FIND_WORLD: &str = "uberweb";
 /// find.js stops counting matches here (its `MAX`).
 const FIND_MAX: u32 = 1000;
 
-struct Browser {
+/// What all windows share: cookies and site data, history, the ad
+/// blocking rules and the Bitwarden vault, which stays unlocked across
+/// windows.
+pub struct Shared {
     config: Rc<Config>,
     session: webkit6::NetworkSession,
     settings: webkit6::Settings,
-    /// Shared by all tabs; holds the find highlight colors and the ad
-    /// blocking rules.
+    /// Holds the find highlight colors and the ad blocking rules.
+    content: webkit6::UserContentManager,
+    history: Rc<RefCell<History>>,
+    vault: Rc<Vault>,
+    /// The open windows.
+    windows: RefCell<Vec<Weak<Browser>>>,
+    /// Windows opened so far, to give each its own CSS class.
+    windows_opened: Cell<u32>,
+}
+
+impl Shared {
+    /// Sets up what windows share. Before the first window is opened.
+    pub fn new(config: Rc<Config>) -> Rc<Self> {
+        let session = web::session(&config);
+        web::handle_downloads(&session, config.downloads.clone());
+        let history = Rc::new(RefCell::new(History::open(
+            (!config.ephemeral).then(|| config::data_dir().join("history.tsv")),
+            config.history_limit,
+        )));
+
+        let content = webkit6::UserContentManager::new();
+        content.add_style_sheet(&webkit6::UserStyleSheet::new(
+            &find_css(&config.find),
+            webkit6::UserContentInjectedFrames::AllFrames,
+            // At user level WebKit ignores the text `color` of highlights.
+            webkit6::UserStyleLevel::Author,
+            &[],
+            &[],
+        ));
+        // WebKit drops a script world that nothing refers to, and find.js
+        // keeps its state in its world between calls. A script for the
+        // world keeps it alive.
+        content.add_script(&webkit6::UserScript::for_world(
+            "",
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::End,
+            FIND_WORLD,
+            &[],
+            &[],
+        ));
+        adblock::attach(&config.adblock, &content);
+
+        if let Some(display) = gdk::Display::default() {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(
+                ".address-button { min-height: 24px; min-width: 24px; padding: 0 4px; }
+                 .zoom-pill { border-radius: 999px; padding: 0 8px; }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        Rc::new(Self {
+            vault: Vault::new(&config),
+            config,
+            session,
+            settings: web::settings(),
+            content,
+            history,
+            windows: RefCell::default(),
+            windows_opened: Cell::new(0),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Opens `uris` in new tabs of the window used last, the first of them
+    /// selected, or in a new window when none is open.
+    pub fn open_tabs(self: &Rc<Self>, app: &adw::Application, uris: &[String]) {
+        let last = app.active_window();
+        let browser = self
+            .windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|b| Some(b.window.upcast_ref::<gtk::Window>()) == last.as_ref());
+        match browser {
+            Some(browser) => {
+                browser.open_uris(uris);
+                browser.window.present();
+            }
+            None => open(app, self, uris),
+        }
+    }
+}
+
+struct Browser {
+    shared: Rc<Shared>,
+    config: Rc<Config>,
+    session: webkit6::NetworkSession,
+    settings: webkit6::Settings,
     content: webkit6::UserContentManager,
     history: Rc<RefCell<History>>,
     window: adw::ApplicationWindow,
@@ -64,16 +162,15 @@ struct Browser {
     address_css: gtk::CssProvider,
     /// The padding `address_css` has, to reload it only when it changes.
     address_padding: Cell<i32>,
+    /// The CSS class `address_css` styles: this window's address entry.
+    address_class: String,
+    /// Set while the window closes, as it closes its tabs.
+    closing: Cell<bool>,
 }
 
 /// Opens a browser window with one tab per URI.
-pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
-    let session = web::session(&config);
-    let history = Rc::new(RefCell::new(History::open(
-        (!config.ephemeral).then(|| config::data_dir().join("history.tsv")),
-        config.history_limit,
-    )));
-
+pub fn open(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) {
+    let config = shared.config.clone();
     let tabs = adw::TabView::new();
     // Its built-in tab shortcuts would bypass the config: the `keys` block
     // binds the same ones by default.
@@ -86,6 +183,9 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
 
     let reload = button("view-refresh-symbolic", "win.reload", "Reload");
     address.add_css_class("address");
+    shared.windows_opened.set(shared.windows_opened.get() + 1);
+    let address_class = format!("address-{}", shared.windows_opened.get());
+    address.add_css_class(&address_class);
 
     // The zoom and mute buttons sit inside the address entry, so it keeps
     // its place and size when they appear.
@@ -152,16 +252,6 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
 
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&tabs));
-    let css = gtk::CssProvider::new();
-    css.load_from_data(
-        ".address-button { min-height: 24px; min-width: 24px; padding: 0 4px; }
-         .zoom-pill { border-radius: 999px; padding: 0 8px; }",
-    );
-    gtk::style_context_add_provider_for_display(
-        &WidgetExt::display(&toasts),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
     let address_css = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(
         &WidgetExt::display(&toasts),
@@ -182,10 +272,8 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         .content(&toolbar)
         .build();
 
-    web::handle_downloads(&session, config.downloads.clone(), &toasts);
-
     let browser = Rc::new_cyclic(|weak: &std::rc::Weak<Browser>| Browser {
-        completion: Completion::attach(&address, history.clone(), config.autofill, {
+        completion: Completion::attach(&address, shared.history.clone(), config.autofill, {
             let weak = weak.clone();
             move |uri| {
                 if let Some(browser) = weak.upgrade() {
@@ -193,35 +281,14 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
                 }
             }
         }),
+        shared: shared.clone(),
         config: config.clone(),
-        session,
-        settings: web::settings(),
-        content: {
-            let content = webkit6::UserContentManager::new();
-            content.add_style_sheet(&webkit6::UserStyleSheet::new(
-                &find_css(&config.find),
-                webkit6::UserContentInjectedFrames::AllFrames,
-                // At user level WebKit ignores the text `color` of highlights.
-                webkit6::UserStyleLevel::Author,
-                &[],
-                &[],
-            ));
-            // WebKit drops a script world that nothing refers to, and find.js
-            // keeps its state in its world between calls. A script for the
-            // world keeps it alive.
-            content.add_script(&webkit6::UserScript::for_world(
-                "",
-                webkit6::UserContentInjectedFrames::TopFrame,
-                webkit6::UserScriptInjectionTime::End,
-                FIND_WORLD,
-                &[],
-                &[],
-            ));
-            content
-        },
-        history,
+        session: shared.session.clone(),
+        settings: shared.settings.clone(),
+        content: shared.content.clone(),
+        history: shared.history.clone(),
         window: window.clone(),
-        vault: Vault::new(&config, &toasts),
+        vault: shared.vault.clone(),
         toolbar,
         tabs: tabs.clone(),
         address: address.clone(),
@@ -238,9 +305,11 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         address_buttons,
         address_css,
         address_padding: Cell::new(-1),
+        address_class,
+        closing: Cell::new(false),
     });
     browser.install_actions(app);
-    adblock::attach(&config.adblock, &browser.content, &toasts);
+    shared.windows.borrow_mut().push(Rc::downgrade(&browser));
 
     address.connect_activate({
         let browser = browser.clone();
@@ -319,11 +388,18 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         }
     });
     tabs.connect_n_pages_notify({
-        let window = window.clone();
+        let browser = browser.clone();
         move |tabs| {
-            if tabs.n_pages() == 0 {
-                window.close();
+            if tabs.n_pages() == 0 && !browser.closing.get() {
+                browser.window.close();
             }
+        }
+    });
+    window.connect_close_request({
+        let browser = browser.clone();
+        move |_| {
+            browser.close();
+            glib::Propagation::Proceed
         }
     });
 
@@ -347,15 +423,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
         }
     });
 
-    for (i, uri) in uris.iter().enumerate() {
-        let view = browser.new_view();
-        browser.add_view(&view, None, i == 0);
-        view.load_uri(&address::resolve(
-            uri,
-            &browser.config.search,
-            &browser.config.http_hosts,
-        ));
-    }
+    browser.open_uris(uris);
     window.present();
 }
 
@@ -368,9 +436,47 @@ fn button(icon: &str, action: &str, tooltip: &str) -> gtk::Button {
 }
 
 impl Browser {
+    /// Opens `uris` in new tabs at the end, and selects the first.
+    fn open_uris(self: &Rc<Self>, uris: &[String]) {
+        for (i, uri) in uris.iter().enumerate() {
+            let view = self.new_view();
+            self.add_view(&view, None, i == 0);
+            view.load_uri(&address::resolve(
+                uri,
+                &self.config.search,
+                &self.config.http_hosts,
+            ));
+        }
+    }
+
+    /// Lets go of the window's tabs and what else would outlive it, as the
+    /// window closes. The handlers this window's widgets have refer to the
+    /// `Browser`, which refers to them, so it isn't freed: its tabs are,
+    /// which stops their pages.
+    fn close(&self) {
+        self.closing.set(true);
+        self.stop_finding();
+        while self.tabs.n_pages() > 0 {
+            self.tabs.close_page(&self.tabs.nth_page(0));
+        }
+        gtk::style_context_remove_provider_for_display(
+            &WidgetExt::display(&self.window),
+            &self.address_css,
+        );
+        self.shared
+            .windows
+            .borrow_mut()
+            .retain(|b| b.upgrade().is_some_and(|b| !b.closing.get()));
+    }
+
     /// Registers the `win.*` actions and binds their configured keys.
     fn install_actions(self: &Rc<Self>, app: &adw::Application) {
         let custom: &[(&str, Activate)] = &[
+            ("new-window", |b| {
+                if let Some(app) = b.window.application().and_downcast::<adw::Application>() {
+                    open(&app, &b.shared, std::slice::from_ref(&b.config.homepage));
+                }
+            }),
             ("reload", |b| b.with_view(|v| v.reload())),
             ("stop", |b| b.with_view(|v| v.stop_loading())),
             ("new-tab", |b| {
@@ -953,7 +1059,10 @@ impl Browser {
             + 8;
         if self.address_padding.replace(padding) != padding {
             self.address_css
-                .load_from_data(&format!("entry.address {{ padding-right: {padding}px; }}"));
+                .load_from_data(&format!(
+                    "entry.{} {{ padding-right: {padding}px; }}",
+                    self.address_class
+                ));
         }
 
         // Don't overwrite what the user is typing.

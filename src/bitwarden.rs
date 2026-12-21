@@ -32,6 +32,7 @@ use webkit6::prelude::WebViewExt;
 use webkit6::{gio, glib, gtk};
 
 use crate::config::Config;
+use crate::toasts;
 
 const FILL_JS: &str = include_str!("fill.js");
 /// The script world fill.js runs in, apart from the page's scripts.
@@ -104,7 +105,8 @@ enum LoginEnd {
     Failed(String),
 }
 
-/// The Bitwarden vault, shared by a window's tabs.
+/// The Bitwarden vault, shared by all windows. Its toasts are shown in the
+/// window of the tab they're about, or else the one used last.
 pub struct Vault {
     enabled: bool,
     hint: bool,
@@ -113,7 +115,6 @@ pub struct Vault {
     email: Option<String>,
     /// The server to log in to; bw's when `None`.
     server: Option<String>,
-    toasts: adw::ToastOverlay,
     /// The `fill-login` and `fill-totp` keys, as hints name them.
     login_keys: Option<String>,
     totp_keys: Option<String>,
@@ -134,7 +135,7 @@ pub struct Vault {
 }
 
 impl Vault {
-    pub fn new(config: &Config, toasts: &adw::ToastOverlay) -> Rc<Self> {
+    pub fn new(config: &Config) -> Rc<Self> {
         let keys = |action: &str| {
             config
                 .keys
@@ -150,7 +151,6 @@ impl Vault {
             command: config.bitwarden.command.clone(),
             email: config.bitwarden.email.clone(),
             server: config.bitwarden.server.clone(),
-            toasts: toasts.clone(),
             login_keys: keys("fill-login"),
             totp_keys: keys("fill-totp"),
             bw_server: RefCell::new(None),
@@ -169,7 +169,7 @@ impl Vault {
                 };
                 // Only while unlocked: never asks for the master password.
                 if vault.logins.borrow().is_some() {
-                    vault.spawn_sync(false);
+                    vault.spawn_sync(None);
                 }
                 glib::ControlFlow::Continue
             });
@@ -187,7 +187,7 @@ impl Vault {
                     Ok::<_, String>(())
                 };
                 if let Err(e) = unlocked.await {
-                    vault.toast(&format!("Bitwarden: {e}"));
+                    vault.toast(None::<&gtk::Widget>, &format!("Bitwarden: {e}"));
                 }
             });
         }
@@ -206,7 +206,7 @@ impl Vault {
             let result = vault.run_fill(&view, what).await;
             vault.busy.set(false);
             if let Err(e) = result {
-                vault.toast(&format!("Bitwarden: {e}"));
+                vault.toast(Some(&view), &format!("Bitwarden: {e}"));
             }
         });
     }
@@ -224,16 +224,16 @@ impl Vault {
             let unlocked = vault.unlock(&parent).await;
             vault.busy.set(false);
             match unlocked {
-                Ok(true) => vault.spawn_sync(true),
+                Ok(true) => vault.spawn_sync(Some(parent)),
                 Ok(false) => {}
-                Err(e) => vault.toast(&format!("Bitwarden: {e}")),
+                Err(e) => vault.toast(Some(&parent), &format!("Bitwarden: {e}")),
             }
         });
     }
 
-    /// Syncs the vault in the background; `tell` says so when done.
-    /// Failures are always told.
-    fn spawn_sync(self: &Rc<Self>, tell: bool) {
+    /// Syncs the vault in the background. With `tell`, says so in its
+    /// window when done. Failures are always told.
+    fn spawn_sync(self: &Rc<Self>, tell: Option<gtk::Widget>) {
         if self.syncing.replace(true) {
             return;
         }
@@ -245,9 +245,12 @@ impl Vault {
             };
             vault.syncing.set(false);
             match synced {
-                Ok(()) if tell => vault.toast("Bitwarden is synced"),
-                Ok(()) => {}
-                Err(e) => vault.toast(&format!("Bitwarden: can't sync: {e}")),
+                Ok(()) => {
+                    if let Some(near) = &tell {
+                        vault.toast(Some(near), "Bitwarden is synced");
+                    }
+                }
+                Err(e) => vault.toast(tell.as_ref(), &format!("Bitwarden: can't sync: {e}")),
             }
         });
     }
@@ -291,14 +294,14 @@ impl Vault {
                 return;
             }
             match found.as_str() {
-                "password" => vault.show_hint(&page, Fill::Login, logins),
-                "code" if codes > 0 => vault.show_hint(&page, Fill::Totp, codes),
+                "password" => vault.show_hint(&view, &page, Fill::Login, logins),
+                "code" if codes > 0 => vault.show_hint(&view, &page, Fill::Totp, codes),
                 _ => {}
             }
         });
     }
 
-    fn show_hint(&self, page: &glib::Uri, what: Fill, count: usize) {
+    fn show_hint(&self, view: &webkit6::WebView, page: &glib::Uri, what: Fill, count: usize) {
         let host = page.host().unwrap_or_default();
         let (thing, keys, action) = match what {
             Fill::Login => ("login", &self.login_keys, "win.fill-login"),
@@ -322,15 +325,11 @@ impl Vault {
         if let Some(old) = self.hint_toast.replace(Some(toast.clone())) {
             old.dismiss();
         }
-        self.toasts.add_toast(toast);
+        toasts::show(Some(view.upcast_ref()), toast);
     }
 
-    fn toast(&self, message: &str) {
-        let toast = adw::Toast::builder()
-            .title(message)
-            .use_markup(false)
-            .build();
-        self.toasts.add_toast(toast);
+    fn toast(&self, near: Option<&impl IsA<gtk::Widget>>, message: &str) {
+        toasts::say(near.map(|w| w.upcast_ref()), message);
     }
 
     async fn run_fill(self: &Rc<Self>, view: &webkit6::WebView, what: Fill) -> Result<(), String> {
@@ -421,7 +420,7 @@ impl Vault {
             // For code fields the page doesn't let fill.js find, like ones
             // in frames.
             view.clipboard().set_text(&code);
-            self.toast("No field for the 2FA code; copied it");
+            self.toast(Some(view), "No field for the 2FA code; copied it");
         }
 
         if assign {
@@ -431,7 +430,7 @@ impl Vault {
             };
             let site = site(&page);
             self.assign(&login.id, item, &site).await?;
-            self.toast(&format!("Added {site} to “{}” in Bitwarden", login.name));
+            self.toast(Some(view), &format!("Added {site} to “{}” in Bitwarden", login.name));
         }
         if no_field && what == Fill::Login {
             return Err("no login form on this page".to_owned());
@@ -710,7 +709,7 @@ impl Vault {
     /// them again.
     async fn start_session(self: &Rc<Self>) -> Result<(), String> {
         self.load().await?;
-        self.spawn_sync(false);
+        self.spawn_sync(None);
         Ok(())
     }
 

@@ -59,7 +59,6 @@ const UBO_SOURCE: &str = "https://codeload.github.com/gorhill/uBlock/tar.gz/refs
 struct Blocker {
     settings: Adblock,
     content: webkit6::UserContentManager,
-    toasts: adw::ToastOverlay,
     store: webkit6::UserContentFilterStore,
     http: soup::Session,
     /// The context the extension was set up in, if it was found.
@@ -80,7 +79,6 @@ struct Blocker {
 pub fn attach(
     settings: &Adblock,
     content: &webkit6::UserContentManager,
-    toasts: &adw::ToastOverlay,
 ) {
     if !settings.enabled || settings.lists.is_empty() {
         return;
@@ -114,7 +112,6 @@ pub fn attach(
     let blocker = Rc::new(Blocker {
         settings: settings.clone(),
         content: content.clone(),
-        toasts: toasts.clone(),
         store: webkit6::UserContentFilterStore::new(&dir().join("compiled").to_string_lossy()),
         http,
         extension,
@@ -369,8 +366,7 @@ impl Blocker {
         if *self.reported.borrow() != problems {
             for problem in &problems {
                 eprintln!("uberweb: adblock: {problem}");
-                self.toasts
-                    .add_toast(adw::Toast::new(&format!("Ad blocking: {problem}")));
+                crate::toasts::say(None, &format!("Ad blocking: {problem}"));
             }
             self.reported.replace(problems);
         }

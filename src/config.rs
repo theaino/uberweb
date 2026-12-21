@@ -20,6 +20,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("back", &["<Alt>Left", "Button8"]),
     ("forward", &["<Alt>Right", "Button9"]),
     ("reload", &["F5", "<Control>r"]),
+    ("new-window", &["<Control>n"]),
     ("new-tab", &["<Control>t"]),
     ("close-tab", &["<Control>w"]),
     ("focus-address", &["<Control>l", "F6"]),

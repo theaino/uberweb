@@ -5,10 +5,16 @@ single declarative KDL file.
 
 ```sh
 nix develop          # or let direnv load the flake
-cargo run                              # opens the homepage
+cargo run                              # opens a window on the homepage
 cargo run -- example.com "rust traits" # one tab per argument
 cargo run -- --config ./my.kdl ./some/file.html
 ```
+
+One process runs every window: launching uberweb while it runs opens a new
+window, and launching it with URLs opens them as tabs in the window used
+last. All windows share cookies and site data, history and the Bitwarden
+vault, so it is unlocked once for all of them. `--config` applies only to the
+launch that starts the process. `new-window` (Ctrl+N) opens a window too.
 
 Arguments and address-bar text resolve the same way: full URIs pass through,
 existing file paths open as `file://`, things that look like a host get

@@ -23,6 +23,15 @@ history-limit 10000
 // selecting the added part; Enter opens that page, Backspace drops it.
 autofill #true
 
+// Typed addresses without a scheme open with https://, except those whose
+// host matches one of these, which open with http://: a host, a "*." suffix
+// for the names under it, or an IP address or CIDR network. The default is
+// this machine and the local network, listed below; giving any replaces the
+// whole list, and `http-hosts` without a value opens everything with https://.
+http-hosts "localhost" "*.localhost" "127.0.0.0/8" "::1" \
+    "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" \
+    "fc00::/7" "fe80::/10" "*.local" "*.lan" "*.home.arpa"
+
 // Modifiers that make scrolling zoom, in GTK syntax like "<Control><Shift>".
 // `scroll-zoom` without a value turns it off.
 scroll-zoom "<Control>"

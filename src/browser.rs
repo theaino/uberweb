@@ -343,7 +343,11 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     for (i, uri) in uris.iter().enumerate() {
         let view = browser.new_view();
         browser.add_view(&view, None, i == 0);
-        view.load_uri(&address::resolve(uri, &browser.config.search));
+        view.load_uri(&address::resolve(
+            uri,
+            &browser.config.search,
+            &browser.config.http_hosts,
+        ));
     }
     window.present();
 }
@@ -365,7 +369,11 @@ impl Browser {
             ("new-tab", |b| {
                 let view = b.new_view();
                 b.add_view(&view, None, true);
-                view.load_uri(&address::resolve(&b.config.homepage, &b.config.search));
+                view.load_uri(&address::resolve(
+                    &b.config.homepage,
+                    &b.config.search,
+                    &b.config.http_hosts,
+                ));
                 b.address.grab_focus();
             }),
             ("close-tab", |b| {
@@ -511,7 +519,11 @@ impl Browser {
     /// Loads `input`, resolved like typed text, in the current tab.
     fn load(&self, input: &str) {
         self.with_view(|view| {
-            view.load_uri(&address::resolve(input, &self.config.search));
+            view.load_uri(&address::resolve(
+                input,
+                &self.config.search,
+                &self.config.http_hosts,
+            ));
             view.grab_focus();
         });
     }

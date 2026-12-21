@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
+
+use crate::address::{DEFAULT_HTTP_HOSTS, HostPattern};
 use webkit6::{CookieAcceptPolicy, glib, gtk};
 
 /// Window actions that keys and mouse buttons can be bound to, with their
@@ -211,6 +213,9 @@ pub struct Config {
     pub history_limit: usize,
     /// Completes the address being typed with the best matching page.
     pub autofill: bool,
+    /// Hosts that typed addresses open with `http://` rather than
+    /// `https://`; empty for none.
+    pub http_hosts: Vec<HostPattern>,
     pub cookies: CookieAcceptPolicy,
     /// Folder that downloads are saved to.
     pub downloads: PathBuf,
@@ -240,6 +245,10 @@ impl Default for Config {
             ephemeral: false,
             history_limit: 10_000,
             autofill: true,
+            http_hosts: DEFAULT_HTTP_HOSTS
+                .iter()
+                .map(|p| HostPattern::parse(p).expect("default http host"))
+                .collect(),
             cookies: CookieAcceptPolicy::NoThirdParty,
             downloads: glib::user_special_dir(glib::UserDirectory::Downloads)
                 .unwrap_or_else(|| glib::home_dir().join("Downloads")),
@@ -380,6 +389,13 @@ fn parse(text: &str) -> Result<Config, Error> {
             }
             "autofill" => {
                 config.autofill = single_value(node, "#true or #false", KdlValue::as_bool)?
+            }
+            "http-hosts" => {
+                config.http_hosts = strings(node)?
+                    .iter()
+                    .map(|p| HostPattern::parse(p))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| error(node.span().offset(), format!("`http-hosts`: {e}")))?;
             }
             "cookies" => {
                 let value = single_string(node)?;
@@ -906,6 +922,7 @@ mod tests {
         assert!(message("keys { teleport \"F1\" }").contains("unknown action"));
         assert!(message("zoom 0").contains("between"));
         assert!(message("ephemeral \"yes\"").contains("#true"));
+        assert!(message("http-hosts \"10.0.0.0/40\"").contains("prefix length"));
         assert!(message("history-limit -1").contains("whole number"));
         assert!(message("history-limit 1.5").contains("whole number"));
         assert!(message("cookies \"some\"").contains("no-third-party"));
@@ -929,7 +946,7 @@ mod tests {
     #[test]
     fn reads_web_settings() {
         let config = parse(
-            "zoom 1.5\nephemeral #true\nhistory-limit 50\nautofill #false\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
+            "zoom 1.5\nephemeral #true\nhistory-limit 50\nautofill #false\nhttp-hosts \"dev.test\" \"10.0.0.0/8\"\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
              permissions {\n  \"a.test\" camera=\"allow\" location=\"deny\"\n}",
         )
         .ok()
@@ -938,6 +955,15 @@ mod tests {
         assert!(config.ephemeral);
         assert_eq!(config.history_limit, 50);
         assert!(!config.autofill);
+        assert_eq!(
+            config.http_hosts,
+            [
+                HostPattern::Name("dev.test".to_owned()),
+                HostPattern::Network("10.0.0.0".parse().unwrap(), 8),
+            ]
+        );
+        assert!(parse("http-hosts").ok().unwrap().http_hosts.is_empty());
+        assert_eq!(Config::default().http_hosts.len(), DEFAULT_HTTP_HOSTS.len());
         assert_eq!(config.cookies, CookieAcceptPolicy::Never);
         assert_eq!(config.downloads, Path::new("/tmp/dl"));
         let site = &config.permissions["a.test"];
@@ -980,6 +1006,13 @@ mod tests {
             .map_err(|e| e.message)
             .unwrap();
         assert_eq!(adblock, Adblock::default());
+    }
+
+    #[test]
+    fn example_http_hosts_are_the_default() {
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let node = document.get("http-hosts").unwrap();
+        assert_eq!(strings(node).ok().unwrap(), DEFAULT_HTTP_HOSTS);
     }
 
     #[test]

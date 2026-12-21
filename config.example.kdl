@@ -15,6 +15,10 @@ zoom 1.0
 // ~/.cache/uberweb.
 ephemeral #false
 
+// Most visited pages kept for address-bar suggestions; the least recently
+// visited are dropped first. 0 keeps no history.
+history-limit 10000
+
 // Modifiers that make scrolling zoom, in GTK syntax like "<Control><Shift>".
 // `scroll-zoom` without a value turns it off.
 scroll-zoom "<Control>"

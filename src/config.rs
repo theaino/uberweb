@@ -126,6 +126,8 @@ pub struct Config {
     /// Keep cookies, site storage, cache and history only until the browser
     /// closes.
     pub ephemeral: bool,
+    /// Most pages kept in the history; 0 keeps none.
+    pub history_limit: usize,
     pub cookies: CookieAcceptPolicy,
     /// Folder that downloads are saved to.
     pub downloads: PathBuf,
@@ -151,6 +153,7 @@ impl Default for Config {
             search: "https://duckduckgo.com/?q={}".to_owned(),
             zoom: 1.0,
             ephemeral: false,
+            history_limit: 10_000,
             cookies: CookieAcceptPolicy::NoThirdParty,
             downloads: glib::user_special_dir(glib::UserDirectory::Downloads)
                 .unwrap_or_else(|| glib::home_dir().join("Downloads")),
@@ -281,6 +284,11 @@ fn parse(text: &str) -> Result<Config, Error> {
             }
             "ephemeral" => {
                 config.ephemeral = single_value(node, "#true or #false", KdlValue::as_bool)?
+            }
+            "history-limit" => {
+                config.history_limit = single_value(node, "a whole number of pages", |v| {
+                    v.as_integer().and_then(|i| usize::try_from(i).ok())
+                })?
             }
             "cookies" => {
                 let value = single_string(node)?;
@@ -659,6 +667,8 @@ mod tests {
         assert!(message("keys { teleport \"F1\" }").contains("unknown action"));
         assert!(message("zoom 0").contains("between"));
         assert!(message("ephemeral \"yes\"").contains("#true"));
+        assert!(message("history-limit -1").contains("whole number"));
+        assert!(message("history-limit 1.5").contains("whole number"));
         assert!(message("cookies \"some\"").contains("no-third-party"));
         assert!(message("downloads \"dl\"").contains("absolute"));
         assert!(message("permissions { \"a.test\" camera=\"maybe\" }").contains("allow"));
@@ -674,13 +684,14 @@ mod tests {
     #[test]
     fn reads_web_settings() {
         let config = parse(
-            "zoom 1.5\nephemeral #true\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
+            "zoom 1.5\nephemeral #true\nhistory-limit 50\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
              permissions {\n  \"a.test\" camera=\"allow\" location=\"deny\"\n}",
         )
         .ok()
         .unwrap();
         assert_eq!(config.zoom, 1.5);
         assert!(config.ephemeral);
+        assert_eq!(config.history_limit, 50);
         assert_eq!(config.cookies, CookieAcceptPolicy::Never);
         assert_eq!(config.downloads, Path::new("/tmp/dl"));
         let site = &config.permissions["a.test"];

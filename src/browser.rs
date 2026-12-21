@@ -68,6 +68,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     let session = web::session(&config);
     let history = Rc::new(RefCell::new(History::open(
         (!config.ephemeral).then(|| config::data_dir().join("history.tsv")),
+        config.history_limit,
     )));
 
     let tabs = adw::TabView::new();

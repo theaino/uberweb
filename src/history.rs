@@ -18,11 +18,22 @@ struct Entry {
     last: u64,
 }
 
-#[derive(Default)]
 pub struct History {
     entries: HashMap<String, Entry>,
     /// `None` keeps the history in memory only.
     file: Option<File>,
+    /// Most pages kept; the least recently visited are dropped first.
+    limit: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        History {
+            entries: HashMap::new(),
+            file: None,
+            limit: usize::MAX,
+        }
+    }
 }
 
 pub struct Match {
@@ -31,23 +42,28 @@ pub struct Match {
 }
 
 impl History {
-    /// Loads and compacts the history at `path`; `None` keeps it in memory.
+    /// Loads and compacts the history at `path`, keeping at most `limit`
+    /// pages; `None` keeps it in memory. A limit of 0 records nothing.
     /// Errors are reported and leave the history in memory only, since a
     /// broken history file shouldn't stop the browser.
-    pub fn open(path: Option<PathBuf>) -> History {
-        let Some(path) = path else {
-            return History::default();
+    pub fn open(path: Option<PathBuf>, limit: usize) -> History {
+        let in_memory = History {
+            limit,
+            ..History::default()
         };
-        match Self::load(&path) {
+        let Some(path) = path else {
+            return in_memory;
+        };
+        match Self::load(&path, limit) {
             Ok(history) => history,
             Err(e) => {
                 eprintln!("uberweb: history {}: {e}", path.display());
-                History::default()
+                in_memory
             }
         }
     }
 
-    fn load(path: &Path) -> std::io::Result<History> {
+    fn load(path: &Path, limit: usize) -> std::io::Result<History> {
         let mut entries = HashMap::new();
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -60,6 +76,7 @@ impl History {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        prune(&mut entries, limit);
 
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -76,6 +93,7 @@ impl History {
         Ok(History {
             entries,
             file: Some(file),
+            limit,
         })
     }
 
@@ -108,6 +126,9 @@ impl History {
     }
 
     fn record(&mut self, uri: String, record: Entry) {
+        if self.limit == 0 {
+            return;
+        }
         if let Some(file) = &mut self.file
             && let Err(e) = writeln!(file, "{}", format_line(&uri, &record))
         {
@@ -115,6 +136,8 @@ impl History {
             self.file = None;
         }
         merge(&mut self.entries, uri, record);
+        // The file keeps the dropped pages until it is compacted at startup.
+        prune(&mut self.entries, self.limit);
     }
 
     /// Up to `limit` pages whose URI or title contains every word of
@@ -159,6 +182,22 @@ fn merge(entries: &mut HashMap<String, Entry>, uri: String, record: Entry) {
     entry.last = entry.last.max(record.last);
     if !record.title.is_empty() {
         entry.title = record.title;
+    }
+}
+
+/// Drops the least recently visited pages until at most `limit` are left.
+fn prune(entries: &mut HashMap<String, Entry>, limit: usize) {
+    let excess = entries.len().saturating_sub(limit);
+    if excess == 0 {
+        return;
+    }
+    let mut oldest: Vec<_> = entries
+        .iter()
+        .map(|(uri, e)| (e.last, uri.clone()))
+        .collect();
+    oldest.select_nth_unstable(excess - 1);
+    for (_, uri) in &oldest[..excess] {
+        entries.remove(uri);
     }
 }
 
@@ -232,18 +271,42 @@ mod tests {
     fn persists_and_compacts() {
         let dir = std::env::temp_dir().join(format!("uberweb-test-{}", std::process::id()));
         let path = dir.join("history.tsv");
-        let mut history = History::open(Some(path.clone()));
+        let mut history = History::open(Some(path.clone()), 10);
         history.visit("https://a.test/", "");
         history.set_title("https://a.test/", "A");
         history.visit("https://a.test/", "A");
         drop(history);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
 
-        let history = History::open(Some(path.clone()));
+        let history = History::open(Some(path.clone()), 10);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("\t2\thttps://a.test/\tA"));
         assert_eq!(history.search("a.test", 1)[0].title, "A");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_most_recent_pages() {
+        let mut entries = HashMap::new();
+        for (uri, last) in [("a", 3), ("b", 1), ("c", 2)] {
+            merge(
+                &mut entries,
+                uri.to_owned(),
+                Entry {
+                    title: String::new(),
+                    visits: 1,
+                    last,
+                },
+            );
+        }
+        prune(&mut entries, 2);
+        let mut kept: Vec<_> = entries.keys().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, ["a", "c"]);
+
+        let mut history = History::open(None, 0);
+        history.visit("https://a.test/", "");
+        assert!(uris(&history, "a.test").is_empty());
     }
 }

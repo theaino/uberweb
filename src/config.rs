@@ -209,6 +209,8 @@ pub struct Config {
     pub ephemeral: bool,
     /// Most pages kept in the history; 0 keeps none.
     pub history_limit: usize,
+    /// Completes the address being typed with the best matching page.
+    pub autofill: bool,
     pub cookies: CookieAcceptPolicy,
     /// Folder that downloads are saved to.
     pub downloads: PathBuf,
@@ -237,6 +239,7 @@ impl Default for Config {
             zoom: 1.0,
             ephemeral: false,
             history_limit: 10_000,
+            autofill: true,
             cookies: CookieAcceptPolicy::NoThirdParty,
             downloads: glib::user_special_dir(glib::UserDirectory::Downloads)
                 .unwrap_or_else(|| glib::home_dir().join("Downloads")),
@@ -374,6 +377,9 @@ fn parse(text: &str) -> Result<Config, Error> {
                 config.history_limit = single_value(node, "a whole number of pages", |v| {
                     v.as_integer().and_then(|i| usize::try_from(i).ok())
                 })?
+            }
+            "autofill" => {
+                config.autofill = single_value(node, "#true or #false", KdlValue::as_bool)?
             }
             "cookies" => {
                 let value = single_string(node)?;
@@ -923,7 +929,7 @@ mod tests {
     #[test]
     fn reads_web_settings() {
         let config = parse(
-            "zoom 1.5\nephemeral #true\nhistory-limit 50\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
+            "zoom 1.5\nephemeral #true\nhistory-limit 50\nautofill #false\ncookies \"never\"\ndownloads \"/tmp/dl\"\n\
              permissions {\n  \"a.test\" camera=\"allow\" location=\"deny\"\n}",
         )
         .ok()
@@ -931,6 +937,7 @@ mod tests {
         assert_eq!(config.zoom, 1.5);
         assert!(config.ephemeral);
         assert_eq!(config.history_limit, 50);
+        assert!(!config.autofill);
         assert_eq!(config.cookies, CookieAcceptPolicy::Never);
         assert_eq!(config.downloads, Path::new("/tmp/dl"));
         let site = &config.permissions["a.test"];

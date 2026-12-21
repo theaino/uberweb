@@ -178,7 +178,7 @@ pub fn open(app: &adw::Application, config: Rc<Config>, uris: &[String]) {
     web::handle_downloads(&session, config.downloads.clone(), &toasts);
 
     let browser = Rc::new_cyclic(|weak: &std::rc::Weak<Browser>| Browser {
-        completion: Completion::attach(&address, history.clone(), {
+        completion: Completion::attach(&address, history.clone(), config.autofill, {
             let weak = weak.clone();
             move |uri| {
                 if let Some(browser) = weak.upgrade() {
@@ -424,7 +424,9 @@ impl Browser {
             ("fill-totp", |b| b.fill(Fill::Totp)),
             ("devtools", |b| {
                 b.with_view(|v| {
-                    let Some(inspector) = v.inspector() else { return };
+                    let Some(inspector) = v.inspector() else {
+                        return;
+                    };
                     // The inspector has its own web view only while it is open.
                     if inspector.web_view().is_some() {
                         inspector.close();

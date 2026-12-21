@@ -1,13 +1,17 @@
 //! Address bar suggestions from history, shown in a popover under the entry.
 //! Up and Down select a suggestion, Enter or a click opens it, Escape hides
 //! the list.
+//!
+//! With autofill, typing at the end of the entry completes it with the rest of
+//! the best suggestion's address, selected so typing on replaces it and
+//! Backspace drops it. While the entry shows it, Enter opens that page.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use webkit6::{gdk, glib, gtk, gtk::pango, prelude::*};
 
-use crate::history::History;
+use crate::history::{self, History};
 
 const LIMIT: usize = 8;
 
@@ -17,14 +21,21 @@ pub struct Completion {
     list: gtk::ListBox,
     /// The URIs of the rows in `list`, in order.
     uris: RefCell<Vec<String>>,
+    /// The entry's text as last typed, without autofill.
+    typed: RefCell<String>,
+    /// Whether the entry shows the first suggestion autofilled.
+    filled: Cell<bool>,
+    /// Set while the entry's text is changed here, not by typing.
+    editing: Cell<bool>,
 }
 
 impl Completion {
-    /// Attaches suggestions to `entry`. `open` is called with the URI of a
-    /// clicked suggestion.
+    /// Attaches suggestions to `entry`, autofilling it if `autofill`. `open`
+    /// is called with the URI of a clicked suggestion.
     pub fn attach(
         entry: &gtk::Entry,
         history: Rc<RefCell<History>>,
+        autofill: bool,
         open: impl Fn(&str) + 'static,
     ) -> Rc<Completion> {
         let list = gtk::ListBox::builder()
@@ -51,6 +62,9 @@ impl Completion {
             popover,
             list,
             uris: RefCell::default(),
+            typed: RefCell::default(),
+            filled: Cell::default(),
+            editing: Cell::default(),
         });
 
         entry.connect_changed({
@@ -58,8 +72,26 @@ impl Completion {
             move |entry| {
                 // Text set by the browser while the entry isn't focused (the
                 // current page's address) isn't a query.
-                if entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
-                    completion.update(&history.borrow(), &entry.text());
+                if completion.editing.get() {
+                    return;
+                }
+                let text = entry.text();
+                // Deleting from the end, which includes Backspace on the
+                // autofilled part, shouldn't complete it again.
+                let deleted = completion.typed.borrow().starts_with(text.as_str());
+                *completion.typed.borrow_mut() = text.to_string();
+                if !entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
+                    return;
+                }
+                completion.update(&history.borrow(), &text);
+                if autofill && !deleted {
+                    // When idle, so the cursor has moved past the new text.
+                    let completion = Rc::downgrade(&completion);
+                    glib::idle_add_local_once(move || {
+                        if let Some(completion) = completion.upgrade() {
+                            completion.autofill(&text);
+                        }
+                    });
                 }
             }
         });
@@ -76,7 +108,10 @@ impl Completion {
                 match key {
                     gdk::Key::Down => completion.move_selection(1),
                     gdk::Key::Up => completion.move_selection(-1),
-                    gdk::Key::Escape => completion.hide(),
+                    gdk::Key::Escape => {
+                        completion.unfill();
+                        completion.hide();
+                    }
                     _ => return glib::Propagation::Proceed,
                 }
                 glib::Propagation::Stop
@@ -115,9 +150,46 @@ impl Completion {
     pub fn hide(&self) {
         self.popover.popdown();
         self.list.unselect_all();
+        self.filled.set(false);
+    }
+
+    /// Completes `typed` with the rest of the first suggestion's address and
+    /// selects that suggestion, if the entry still holds `typed` with the
+    /// cursor at its end.
+    fn autofill(&self, typed: &str) {
+        let entry = &self.entry;
+        let end = typed.chars().count() as i32;
+        if !self.popover.is_visible()
+            || entry.text() != typed
+            || entry.position() != end
+            || entry.selection_bounds().is_some()
+        {
+            return;
+        }
+        let uris = self.uris.borrow();
+        let Some(rest) = uris.first().and_then(|uri| history::autofill(uri, typed)) else {
+            return;
+        };
+        self.editing.set(true);
+        entry.insert_text(rest, &mut end.clone());
+        entry.select_region(end, -1);
+        self.editing.set(false);
+        self.list.select_row(self.list.row_at_index(0).as_ref());
+        self.filled.set(true);
+    }
+
+    /// Takes the autofilled part out of the entry again.
+    fn unfill(&self) {
+        if self.filled.replace(false) {
+            self.editing.set(true);
+            self.entry.set_text(&self.typed.borrow());
+            self.entry.set_position(-1);
+            self.editing.set(false);
+        }
     }
 
     fn update(&self, history: &History, query: &str) {
+        self.filled.set(false);
         let matches = history.search(query, LIMIT);
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);

@@ -59,6 +59,7 @@ let
     ++ opt s.zoom (v: node "zoom" { args = [ v ]; })
     ++ opt s.ephemeral (v: node "ephemeral" { args = [ v ]; })
     ++ opt s.history-limit (v: node "history-limit" { args = [ v ]; })
+    ++ opt s.autofill (v: node "autofill" { args = [ v ]; })
     ++ opt s.scroll-zoom (v: node "scroll-zoom" { args = lib.optional (v != false) v; })
     ++ opt s.select-on-focus (v: node "select-on-focus" { args = v; })
     ++ lib.optional (s.find.match != null || s.find.current != null) (
@@ -137,6 +138,7 @@ in
       zoom = nullOr types.number "Page zoom for new tabs; 1.0 is 100%.";
       ephemeral = nullOr types.bool "Keep cookies, site storage, cache and history only until the browser closes.";
       history-limit = nullOr types.ints.unsigned "Most visited pages kept for address-bar suggestions; 0 keeps no history.";
+      autofill = nullOr types.bool "Complete the address being typed with the best matching visited page.";
       scroll-zoom = nullOr (types.either (types.enum [ false ]) types.str) ''
         Modifiers that make scrolling zoom, in GTK syntax like `"<Control><Shift>"`;
         `false` turns it off.

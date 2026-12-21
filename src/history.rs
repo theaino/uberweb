@@ -159,7 +159,7 @@ impl History {
                     .iter()
                     .all(|w| uri_lower.contains(w) || title.contains(w))
                     .then(|| {
-                        let prefix = strip_scheme(&uri_lower).starts_with(&query);
+                        let prefix = autofill(uri, query.trim()).is_some();
                         ((prefix, entry.visits, entry.last), uri, entry)
                     })
             })
@@ -228,10 +228,21 @@ fn format_line(uri: &str, entry: &Entry) -> String {
     )
 }
 
-/// `https://www.example.com/` -> `example.com/`, so typing a host matches.
-fn strip_scheme(uri: &str) -> &str {
-    let rest = uri.split_once("://").map_or(uri, |(_, rest)| rest);
-    rest.strip_prefix("www.").unwrap_or(rest)
+/// What completes `query` to `uri`, if `query` starts its address: as
+/// written, or without the scheme and `www.`, ignoring ASCII case.
+/// `autofill("https://www.example.com/", "ex")` is `Some("ample.com/")`.
+pub fn autofill<'a>(uri: &'a str, query: &str) -> Option<&'a str> {
+    if query.is_empty() {
+        return None;
+    }
+    let host = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    [uri, host, host.strip_prefix("www.").unwrap_or(host)]
+        .into_iter()
+        .find_map(|form| {
+            form.get(..query.len())
+                .filter(|start| start.eq_ignore_ascii_case(query))
+                .map(|_| &form[query.len()..])
+        })
 }
 
 fn now() -> u64 {
@@ -265,6 +276,26 @@ mod tests {
         );
         assert_eq!(uris(&history, "rust KDL"), ["https://docs.rs/kdl"]);
         assert!(uris(&history, " ").is_empty());
+    }
+
+    #[test]
+    fn autofills_addresses() {
+        let uri = "https://www.Example.com/a";
+        assert_eq!(autofill(uri, "ex"), Some("ample.com/a"));
+        assert_eq!(autofill(uri, "WWW.EX"), Some("ample.com/a"));
+        assert_eq!(autofill(uri, "https://www.e"), Some("xample.com/a"));
+        assert_eq!(autofill(uri, "example.com/a"), Some(""));
+        assert_eq!(autofill(uri, "ample"), None);
+        assert_eq!(autofill(uri, ""), None);
+        assert_eq!(autofill("https://ä.test/", "\u{e4}"), Some(".test/"));
+        assert_eq!(autofill("https://ä.test/", "h\u{e4}"), None);
+
+        let mut history = History::default();
+        history.visit("https://news.test/example", "");
+        history.visit("https://news.test/example", "");
+        history.visit("http://example.com/", "");
+        assert_eq!(uris(&history, "https://n")[0], "https://news.test/example");
+        assert_eq!(uris(&history, "exa")[0], "http://example.com/");
     }
 
     #[test]

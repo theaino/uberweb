@@ -80,7 +80,10 @@ programs.uberweb = {
   password through it.
 - Visited pages are kept in `~/.local/share/uberweb/history.tsv` and
   suggested while typing in the address bar (Up/Down to pick, Enter to open).
-  `history-limit` caps how many are kept.
+  The best match whose address starts with what was typed is filled in
+  inline, selected; Enter opens it, typing on narrows it, Backspace or
+  Escape drops it (`autofill #false` turns this off). `history-limit` caps
+  how many are kept.
 - Downloads are saved to the downloads folder without asking; a toast says
   when they finish and can open the file.
 - Camera, microphone, screen sharing, location and notification requests are

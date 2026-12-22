@@ -20,9 +20,6 @@ use crate::{adblock, address, web};
 /// What a window action does when triggered.
 type Activate = fn(&Rc<Browser>);
 
-/// How long libadwaita animates moving a tab (its REORDER_ANIMATION_DURATION).
-const REORDER_TIME: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// The data type of a tab being dragged.
 const TAB_MIME: &str = "application/x-uberweb-tab";
 
@@ -63,6 +60,9 @@ struct DraggedTab {
     /// Where it was when the drag began, to go back to if it is called off.
     origin: glib::WeakRef<adw::TabView>,
     index: i32,
+    /// Where in the tab it was grabbed, and its size then.
+    grab: (f64, f64),
+    size: (i32, i32),
     /// What the drag icon shows: the tab's title.
     label: gtk::Label,
 }
@@ -76,6 +76,19 @@ impl DraggedTab {
             self.label.remove_css_class("hidden");
         } else {
             self.label.add_css_class("hidden");
+        }
+    }
+
+    /// Leaves the tab's place empty in the tab bars in `root` while `gap`:
+    /// over a tab bar a copy of it under the pointer shows it instead.
+    fn show_gap(&self, root: &gtk::Widget, gap: bool) {
+        for tab in tab_widgets(root) {
+            let mine = tab.property::<Option<adw::TabPage>>("page").as_ref() == Some(&self.page);
+            if gap && mine {
+                tab.add_css_class("tab-gap");
+            } else {
+                tab.remove_css_class("tab-gap");
+            }
         }
     }
 }
@@ -132,8 +145,20 @@ impl Shared {
                      background-color: var(--popover-bg-color);
                      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25), 0 4px 16px rgba(0, 0, 0, 0.2);
                  }
+                 tabbar tab.tab-gap { opacity: 0; }
                  .tab-drag-icon { border-radius: 8px; padding: 8px 16px; }
-                 .tab-drag-icon.hidden { background: none; color: transparent; box-shadow: none; }",
+                 .tab-drag-icon.hidden { background: none; color: transparent; box-shadow: none; }
+                 .tab-float {
+                     margin: 12px;
+                     padding: 1px 4px;
+                     border-radius: 9px;
+                     background-color: var(--headerbar-bg-color);
+                     background-image: image(color-mix(in srgb, currentColor 10%, transparent));
+                     color: var(--headerbar-fg-color);
+                     box-shadow: 0 0 0 1px RGB(0 0 0/3%), 0 1px 3px 1px RGB(0 0 0/7%),
+                         0 2px 6px 2px RGB(0 0 0/3%);
+                 }
+                 .tab-float .close { min-width: 20px; min-height: 20px; }",
             );
             gtk::style_context_add_provider_for_display(
                 &display,
@@ -159,6 +184,13 @@ impl Shared {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Shows `dragged` in every tab bar again, as its drag ends.
+    fn close_gaps(&self, dragged: &DraggedTab) {
+        for browser in self.windows.borrow().iter().filter_map(Weak::upgrade) {
+            browser.float_tab(dragged, None);
+        }
     }
 
     /// Puts a dragged tab back where it was when the drag began.
@@ -243,11 +275,8 @@ struct Browser {
     /// tab goes to another window, the window closes when the drag ends:
     /// the drag needs it until then.
     dragging_tab: Cell<bool>,
-    /// Set while a move of a dragged tab within the tab bar is animated.
-    reorder_waiting: Cell<bool>,
-    /// Where a dragged tab was last over this window's tab bar, to look
-    /// again once that is done.
-    last_hover: RefCell<Option<(glib::WeakRef<adw::TabBar>, f64, f64)>>,
+    /// Holds the copy of a tab dragged over the tab bar, under the pointer.
+    tab_float: gtk::Fixed,
 }
 
 /// Opens a browser window with one tab per URI.
@@ -342,13 +371,16 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
     toolbar.add_top_bar(&header);
     toolbar.add_bottom_bar(&find_bar);
     toolbar.set_content(Some(&toasts));
+    let tab_float = gtk::Fixed::builder().can_target(false).build();
+    let window_overlay = gtk::Overlay::builder().child(&toolbar).build();
+    window_overlay.add_overlay(&tab_float);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("uberweb")
         .default_width(1280)
         .default_height(800)
-        .content(&toolbar)
+        .content(&window_overlay)
         .build();
 
     let browser = Rc::new_cyclic(|weak: &std::rc::Weak<Browser>| Browser {
@@ -382,8 +414,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         zoom_button,
         closing: Cell::new(false),
         dragging_tab: Cell::new(false),
-        reorder_waiting: Cell::new(false),
-        last_hover: RefCell::default(),
+        tab_float,
     });
     browser.install_actions(app);
     shared.windows.borrow_mut().push(Rc::downgrade(&browser));
@@ -570,8 +601,10 @@ impl Browser {
     /// libadwaita would start its own, which then doesn't: libadwaita
     /// keeps reordering tabs within the bar.
     fn drag_tabs(self: &Rc<Self>, tab_bar: &adw::TabBar) {
-        // Where the button went down on a tab, in tab bar coordinates.
-        let pressed: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+        // Where the button went down on a tab, in tab bar coordinates, and
+        // where in the tab.
+        type Pressed = ((f64, f64), (f64, f64));
+        let pressed: Rc<Cell<Option<Pressed>>> = Rc::default();
         let dragging = Rc::new(Cell::new(false));
         let events = gtk::EventControllerLegacy::new();
         events.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -589,7 +622,10 @@ impl Browser {
                             .downcast_ref::<gdk::ButtonEvent>()
                             .is_some_and(|b| b.button() == gdk::BUTTON_PRIMARY);
                         let point = bar_point(&bar, event).filter(|_| primary);
-                        pressed.set(point.filter(|&(x, y)| on_tab(&bar, x, y)));
+                        pressed.set(point.and_then(|(x, y)| {
+                            let tab = tab_widget_at(&bar, x, y)?.compute_bounds(&bar)?;
+                            Some(((x, y), (x - f64::from(tab.x()), y - f64::from(tab.y()))))
+                        }));
                     }
                     gdk::EventType::ButtonRelease => {
                         pressed.set(None);
@@ -599,7 +635,8 @@ impl Browser {
                         return glib::Propagation::Stop;
                     }
                     gdk::EventType::MotionNotify => {
-                        let (Some(start), Some(point)) = (pressed.get(), bar_point(&bar, event))
+                        let (Some((start, grab)), Some(point)) =
+                            (pressed.get(), bar_point(&bar, event))
                         else {
                             return glib::Propagation::Proceed;
                         };
@@ -607,7 +644,7 @@ impl Browser {
                             return glib::Propagation::Proceed;
                         }
                         pressed.set(None);
-                        if browser.begin_tab_drag(&bar, event, start, point) {
+                        if browser.begin_tab_drag(&bar, event, start, grab, point) {
                             // Kept from libadwaita, so it doesn't start its own.
                             dragging.set(true);
                             return glib::Propagation::Stop;
@@ -623,12 +660,14 @@ impl Browser {
 
     /// Starts dragging the selected tab, which libadwaita selected as the
     /// pointer began to move it. `start` and `point` are where the drag
-    /// started and is now, in `bar` coordinates.
+    /// started and is now, in `bar` coordinates, and `grab` where in the
+    /// tab it started.
     fn begin_tab_drag(
         self: &Rc<Self>,
         bar: &adw::TabBar,
         event: &gdk::Event,
         start: (f64, f64),
+        grab: (f64, f64),
         point: (f64, f64),
     ) -> bool {
         let (Some(page), Some(device), Some(surface)) = (
@@ -636,6 +675,13 @@ impl Browser {
             event.device(),
             bar.native().and_then(|n| n.surface()),
         ) else {
+            return false;
+        };
+        let Some(bounds) = tab_widgets(bar.upcast_ref())
+            .into_iter()
+            .find(|tab| tab.property::<Option<adw::TabPage>>("page").as_ref() == Some(&page))
+            .and_then(|tab| tab.compute_bounds(bar))
+        else {
             return false;
         };
         let content = gdk::ContentProvider::for_bytes(TAB_MIME, &glib::Bytes::from_static(b""));
@@ -664,6 +710,8 @@ impl Browser {
             index: self.tabs.page_position(&page),
             page,
             origin: self.tabs.downgrade(),
+            grab,
+            size: (bounds.width() as i32, bounds.height() as i32),
             label,
         }));
 
@@ -689,6 +737,7 @@ impl Browser {
     fn end_tab_drag(self: &Rc<Self>, drag: &gdk::Drag, put_back: bool) {
         drag.drop_done(true);
         if let Some(dragged) = self.shared.dragged_tab.take() {
+            self.shared.close_gaps(&dragged);
             if put_back {
                 self.shared.put_back(&dragged);
             } else if let Some(owner) = self.shared.browser_of(&dragged.page.child()) {
@@ -719,28 +768,6 @@ impl Browser {
         }
     }
 
-    /// Moves the dragged tab `page`, in this window, to `index`. Unless
-    /// `now`, not before the last move is done: libadwaita would cut its
-    /// animation short, and the tabs would jump. Then it looks again where
-    /// the pointer is, and moves there, past several tabs at once if need be.
-    fn reorder_dragged(self: &Rc<Self>, page: &adw::TabPage, index: i32, now: bool) {
-        if self.reorder_waiting.get() && !now {
-            return;
-        }
-        self.tabs.reorder_page(page, index);
-        self.reorder_waiting.set(true);
-        let browser = self.clone();
-        glib::timeout_add_local_once(REORDER_TIME, move || {
-            browser.reorder_waiting.set(false);
-            let last = browser.last_hover.borrow().clone();
-            if let Some((bar, x, y)) = last
-                && let Some(bar) = bar.upgrade()
-            {
-                browser.hover_tab(&bar, x, y, false);
-            }
-        });
-    }
-
     /// Takes tabs dropped on this window's tab bar, where they move while
     /// dragged over it. A tab dropped anywhere
     /// else in the window goes to a new window, as outside any.
@@ -761,20 +788,19 @@ impl Browser {
             let bar = tab_bar.downgrade();
             move |_: &gtk::DropTargetAsync, _: &gdk::Drop, x, y| {
                 if let Some(bar) = bar.upgrade() {
-                    browser.hover_tab(&bar, x, y, false);
+                    browser.hover_tab(&bar, x, y);
                 }
                 gdk::DragAction::MOVE
             }
         };
         target.connect_drag_enter(hover());
         target.connect_drag_motion(hover());
-        // Off the bar, the drag icon shows the tab again.
+        // Off the bar, the tab shows in it again.
         target.connect_drag_leave({
             let browser = self.clone();
             move |_, _| {
-                browser.last_hover.take();
                 if let Some(dragged) = &*browser.shared.dragged_tab.borrow() {
-                    dragged.show_icon(true);
+                    browser.float_tab(dragged, None);
                 }
             }
         });
@@ -783,13 +809,13 @@ impl Browser {
             let bar = tab_bar.downgrade();
             move |_, drop, x, y| {
                 if let Some(bar) = bar.upgrade() {
-                    browser.hover_tab(&bar, x, y, true);
+                    browser.hover_tab(&bar, x, y);
                 }
-                browser.last_hover.take();
                 let dragged = browser.shared.dragged_tab.take();
                 let (Some(dragged), Some(bar)) = (dragged, bar.upgrade()) else {
                     return false;
                 };
+                browser.shared.close_gaps(&dragged);
                 drop.finish(gdk::DragAction::MOVE);
                 let Some(owner) = browser.shared.browser_of(&dragged.page.child()) else {
                     return true;
@@ -821,46 +847,81 @@ impl Browser {
         bar.contains(x, y).then_some((x, y))
     }
 
+    /// Shows `dragged` over this window's tab bar where the pointer is, at
+    /// `at`: the bar, and the pointer's x in it. Its place in the bar is
+    /// left empty. Or with `None`, shows it in its place again, and the
+    /// drag icon instead. The window draws the copy, and not the drag icon:
+    /// that doesn't show on every compositor, and would move off the bar.
+    fn float_tab(&self, dragged: &DraggedTab, at: Option<(&adw::TabBar, f64)>) {
+        dragged.show_icon(at.is_none());
+        dragged.show_gap(self.window.upcast_ref(), at.is_some());
+        let Some((bar, x)) = at else {
+            while let Some(child) = self.tab_float.first_child() {
+                self.tab_float.remove(&child);
+            }
+            return;
+        };
+        let tab = self.tab_float.first_child().unwrap_or_else(|| {
+            let tab = tab_icon(&dragged.page, dragged.size.0, dragged.size.1);
+            self.tab_float.put(&tab, 0.0, 0.0);
+            tab
+        });
+        let left = float_left(bar, dragged, x);
+        let top = f64::from(bar.height() - dragged.size.1) / 2.0;
+        let margin = f64::from(TAB_ICON_MARGIN);
+        if let Some(p) = bar.compute_point(
+            &self.tab_float,
+            &gtk::graphene::Point::new(left as f32, top as f32),
+        ) {
+            self.tab_float
+                .move_(&tab, f64::from(p.x()) - margin, f64::from(p.y()) - margin);
+        }
+    }
+
     /// Moves the dragged tab to where the pointer is over this window's tab
-    /// bar, at `x`, `y` in the toolbar, like libadwaita reorders tabs.
-    /// `now`, as it is dropped: without waiting for the last move to end.
-    fn hover_tab(self: &Rc<Self>, bar: &adw::TabBar, x: f64, y: f64, now: bool) {
+    /// bar, at `x`, `y` in the toolbar, like libadwaita reorders tabs: a
+    /// copy of it follows the pointer, and its place moves to where the
+    /// copy is.
+    fn hover_tab(self: &Rc<Self>, bar: &adw::TabBar, x: f64, y: f64) {
         let Some(dragged) = self.shared.dragged_tab.borrow().clone() else {
             return;
         };
-        self.last_hover.replace(Some((bar.downgrade(), x, y)));
-        let point = self.bar_point(bar, x, y);
-        // The tab shows in the bar instead.
-        dragged.show_icon(point.is_none());
-        let Some((x, y)) = point else {
+        let Some((x, _)) = self.bar_point(bar, x, y) else {
+            self.float_tab(&dragged, None);
             return;
         };
+        let left = float_left(bar, &dragged, x);
+        let middle = left + f64::from(dragged.size.0) / 2.0;
         let page = &dragged.page;
         let Some(owner) = self.shared.browser_of(&page.child()) else {
             return;
         };
-        let under = tab_widget_at(bar, x, y).and_then(|tab| {
-            let page = tab.property::<Option<adw::TabPage>>("page")?;
-            let bounds = tab.compute_bounds(bar)?;
-            let after = x > f64::from(bounds.x() + bounds.width() / 2.0);
-            Some((self.tabs.page_position(&page), page, after))
-        });
+        // After the other tabs whose middle is left of the copy's: also
+        // between tabs or past either end, as it comes into the bar from a
+        // side. Not by the tab under the pointer: a tab coming in grows
+        // from nothing, and the one under the pointer is its neighbour.
+        let index = tab_widgets(bar.upcast_ref())
+            .iter()
+            .filter(|tab| {
+                tab.property::<Option<adw::TabPage>>("page").as_ref() != Some(page)
+                    && tab
+                        .compute_bounds(bar)
+                        .is_some_and(|b| f64::from(b.x() + b.width() / 2.0) < middle)
+            })
+            .count();
+        let index = i32::try_from(index).unwrap_or(i32::MAX);
         if owner.tabs == self.tabs {
-            // Takes the place of the tab under the pointer. Between tabs,
-            // it stays.
-            if let Some((index, under, _)) = under
-                && under != *page
-            {
-                self.reorder_dragged(page, index, now);
+            let index = reorder_index(bar, &self.tabs, &dragged, left);
+            if self.tabs.page_position(page) != index {
+                self.tabs.reorder_page(page, index);
             }
         } else {
-            // Before or after the tab under the pointer, by which half.
-            let index = under.map_or(self.tabs.n_pages(), |(index, _, after)| {
-                index + i32::from(after)
-            });
-            owner.tabs.transfer_page(page, &self.tabs, index);
+            owner
+                .tabs
+                .transfer_page(page, &self.tabs, index.min(self.tabs.n_pages()));
         }
         self.tabs.set_selected_page(page);
+        self.float_tab(&dragged, Some((bar, x)));
     }
 
     /// Lets go of the window's tabs and what else would outlive it, as the
@@ -1536,9 +1597,100 @@ fn end_reordering(widget: &gtk::Widget) {
     }
 }
 
-/// Whether `bar` shows a tab at `x`, `y`.
-fn on_tab(bar: &adw::TabBar, x: f64, y: f64) -> bool {
-    tab_widget_at(bar, x, y).is_some()
+/// libadwaita's tab bar spacing between tabs (its SPACING).
+const TAB_SPACING: f64 = 5.0;
+
+/// Where `dragged`, one of the tabs of `tabs`, goes with its copy at `left`
+/// in `bar`, as libadwaita reorders: in the place of the first tab whose
+/// middle the copy covers. Of the tabs as they are laid out now, but for
+/// animations: a tab moving there is where it will be.
+fn reorder_index(bar: &adw::TabBar, tabs: &adw::TabView, dragged: &DraggedTab, left: f64) -> i32 {
+    let widgets: Vec<(adw::TabPage, gtk::graphene::Rect)> = tab_widgets(bar.upcast_ref())
+        .iter()
+        .filter_map(|tab| Some((tab.property("page"), tab.compute_bounds(bar)?)))
+        .filter_map(|(page, bounds): (Option<adw::TabPage>, _)| Some((page?, bounds)))
+        .collect();
+    let bounds = |page: &adw::TabPage| widgets.iter().find(|(p, _)| p == page).map(|(_, b)| *b);
+    let pages: Vec<_> = (0..tabs.n_pages()).map(|i| tabs.nth_page(i)).collect();
+    let mut x = pages
+        .iter()
+        .filter_map(|page| bounds(page).map(|b| f64::from(b.x())))
+        .fold(f64::INFINITY, f64::min);
+    let dragged_width = f64::from(dragged.size.0);
+    for (i, page) in (0..).zip(&pages) {
+        let width = if *page == dragged.page {
+            dragged_width
+        } else {
+            bounds(page).map_or(0.0, |b| f64::from(b.width()))
+        };
+        let middle = x + width / 2.0;
+        if left - TAB_SPACING < middle && middle < left + dragged_width + TAB_SPACING {
+            return i;
+        }
+        x += width + TAB_SPACING;
+    }
+    tabs.n_pages() - 1
+}
+
+/// Where the copy of `dragged` starts in `bar`, with the pointer at `x`:
+/// held where it was grabbed, but kept in the bar.
+fn float_left(bar: &adw::TabBar, dragged: &DraggedTab, x: f64) -> f64 {
+    let max = f64::from(bar.width() - dragged.size.0).max(0.0);
+    (x - dragged.grab.0).clamp(0.0, max)
+}
+
+/// The margin around the copy of a dragged tab, for its shadow: as in its
+/// style.
+const TAB_ICON_MARGIN: i32 = 12;
+
+/// A copy of the tab of `page` to drag, `width` by `height`.
+fn tab_icon(page: &adw::TabPage, width: i32, height: i32) -> gtk::Widget {
+    let icon = gtk::Box::builder()
+        .spacing(4)
+        // A size request takes in the margin.
+        .width_request(width + 2 * TAB_ICON_MARGIN)
+        .height_request(height + 2 * TAB_ICON_MARGIN)
+        .css_classes(["tab-float"])
+        .build();
+    if let Some(gicon) = page.icon() {
+        icon.append(&gtk::Image::from_gicon(&gicon));
+    }
+    // Takes the width the request leaves, not as wide as the title.
+    icon.append(
+        &gtk::Label::builder()
+            .label(page.title().as_str())
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(1)
+            .hexpand(true)
+            .build(),
+    );
+    icon.append(
+        &gtk::Image::builder()
+            .icon_name("window-close-symbolic")
+            .css_classes(["close"])
+            .build(),
+    );
+    icon.upcast()
+}
+
+/// The tab widgets in `root`, in no particular order.
+fn tab_widgets(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    fn walk(widget: &gtk::Widget, tab: glib::Type, found: &mut Vec<gtk::Widget>) {
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if c.type_() == tab {
+                found.push(c.clone());
+            } else {
+                walk(&c, tab, found);
+            }
+            child = c.next_sibling();
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(tab) = glib::Type::from_name("AdwTab") {
+        walk(root, tab, &mut found);
+    }
+    found
 }
 
 /// The tab (libadwaita's AdwTab widget) `bar` shows at `x`, `y`.

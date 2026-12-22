@@ -36,6 +36,10 @@ http-hosts "localhost" "*.localhost" "127.0.0.0/8" "::1" \
 // `scroll-zoom` without a value turns it off.
 scroll-zoom "<Control>"
 
+// Modifiers that make clicking the reload button reload without using
+// cached files. `hard-reload-click` without a value turns it off.
+hard-reload-click "<Shift>"
+
 // Text fields that select all their text when focused, by click or key:
 // "address" and "find". `select-on-focus` without a value turns it off.
 select-on-focus "address" "find"
@@ -131,6 +135,8 @@ keys {
     back "<Alt>Left" "Button8"
     forward "<Alt>Right" "Button9"
     reload "F5" "<Control>r"
+    // Reloads without using cached files.
+    hard-reload "<Shift>F5" "<Control><Shift>r"
     stop
     new-window "<Control>n"
     new-tab "<Control>t"

@@ -298,6 +298,34 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         .build();
 
     let reload = button("view-refresh-symbolic", "win.reload", "Reload");
+    // Clicking with the `hard-reload-click` modifiers reloads past the
+    // cache. Capture phase, so the button's own click, which would also
+    // reload, never starts.
+    let hard_click = gtk::GestureClick::builder()
+        .button(gdk::BUTTON_PRIMARY)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    hard_click.connect_pressed({
+        let modifiers = config.hard_reload_click;
+        move |click, _, _, _| {
+            let held = click.current_event_state() & gtk::accelerator_get_default_mod_mask();
+            let Some(button) = click.widget() else {
+                return;
+            };
+            let reloading = button
+                .downcast_ref::<gtk::Button>()
+                .and_then(|b| b.action_name())
+                .as_deref()
+                == Some("win.reload");
+            if modifiers != Some(held) || !reloading {
+                click.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
+            click.set_state(gtk::EventSequenceState::Claimed);
+            let _ = button.activate_action("win.hard-reload", None);
+        }
+    });
+    reload.add_controller(hard_click);
     // Floats at the top of the page, over it.
     let address_popup = adw::Clamp::builder()
         .child(&address)
@@ -949,6 +977,7 @@ impl Browser {
                 }
             }),
             ("reload", |b| b.with_view(|v| v.reload())),
+            ("hard-reload", |b| b.with_view(|v| v.reload_bypass_cache())),
             ("stop", |b| b.with_view(|v| v.stop_loading())),
             ("new-tab", |b| {
                 let view = b.new_view();

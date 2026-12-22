@@ -20,6 +20,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("back", &["<Alt>Left", "Button8"]),
     ("forward", &["<Alt>Right", "Button9"]),
     ("reload", &["F5", "<Control>r"]),
+    ("hard-reload", &["<Shift>F5", "<Control><Shift>r"]),
     ("new-window", &["<Control>n"]),
     ("new-tab", &["<Control>t"]),
     ("close-tab", &["<Control>w"]),
@@ -243,6 +244,9 @@ pub struct Config {
     pub permissions: HashMap<String, HashMap<Permission, bool>>,
     /// Modifiers that make scrolling zoom; `None` turns it off.
     pub scroll_zoom: Option<gtk::gdk::ModifierType>,
+    /// Modifiers that make clicking the reload button reload past the
+    /// cache; `None` turns it off.
+    pub hard_reload_click: Option<gtk::gdk::ModifierType>,
     /// Find-in-page highlight colors.
     pub find: FindColors,
     pub adblock: Adblock,
@@ -273,6 +277,7 @@ impl Default for Config {
                 .unwrap_or_else(|| glib::home_dir().join("Downloads")),
             permissions: HashMap::new(),
             scroll_zoom: Some(gtk::gdk::ModifierType::CONTROL_MASK),
+            hard_reload_click: Some(gtk::gdk::ModifierType::SHIFT_MASK),
             find: FindColors::default(),
             adblock: Adblock::default(),
             bitwarden: Bitwarden::default(),
@@ -434,18 +439,8 @@ fn parse(text: &str) -> Result<Config, Error> {
                 }
             }
             "permissions" => config.permissions = parse_permissions(node)?,
-            "scroll-zoom" => {
-                config.scroll_zoom = match strings(node)?.as_slice() {
-                    [] => None,
-                    [modifiers] => Some(parse_modifiers(node.span().offset(), modifiers)?),
-                    _ => {
-                        return Err(error(
-                            node.span().offset(),
-                            "`scroll-zoom` takes one string of modifiers, like \"<Control>\"",
-                        ));
-                    }
-                }
-            }
+            "scroll-zoom" => config.scroll_zoom = optional_modifiers(node)?,
+            "hard-reload-click" => config.hard_reload_click = optional_modifiers(node)?,
             "find" => parse_find(node, &mut config.find)?,
             "adblock" => parse_adblock(node, &mut config.adblock)?,
             "bitwarden" => parse_bitwarden(node, &mut config.bitwarden)?,
@@ -469,6 +464,21 @@ fn parse(text: &str) -> Result<Config, Error> {
         }
     }
     Ok(config)
+}
+
+/// `<name> "<modifiers>"`, or `<name>` alone for none.
+fn optional_modifiers(node: &KdlNode) -> Result<Option<gtk::gdk::ModifierType>, Error> {
+    match strings(node)?.as_slice() {
+        [] => Ok(None),
+        [modifiers] => Ok(Some(parse_modifiers(node.span().offset(), modifiers)?)),
+        _ => Err(error(
+            node.span().offset(),
+            &format!(
+                "`{}` takes one string of modifiers, like \"<Control>\"",
+                node.name().value()
+            ),
+        )),
+    }
 }
 
 /// `keys { <action> "<accelerator>"|"<modifiers>Button<n>"... }`. Actions
@@ -1032,6 +1042,21 @@ mod tests {
         assert_eq!(config.find.current.background, "rgb(255,0,0)");
         assert_eq!(config.find.matches, FindColors::default().matches);
         assert!(parse("scroll-zoom").ok().unwrap().scroll_zoom.is_none());
+        assert!(
+            parse("hard-reload-click")
+                .ok()
+                .unwrap()
+                .hard_reload_click
+                .is_none()
+        );
+        assert_eq!(
+            parse("hard-reload-click \"<Control>\"")
+                .ok()
+                .unwrap()
+                .hard_reload_click,
+            Some(gtk::gdk::ModifierType::CONTROL_MASK)
+        );
+        assert!(message("hard-reload-click \"a\" \"b\"").contains("hard-reload-click"));
         let config = parse("select-on-focus \"find\"").ok().unwrap();
         assert_eq!(
             config.select_on_focus,

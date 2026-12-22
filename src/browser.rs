@@ -1,5 +1,6 @@
 //! The browser windows: each has a header bar with navigation controls and
-//! an address entry, a tab bar, one WebKit view per tab, and a find bar.
+//! the tabs, one WebKit view per tab, an address entry that pops up over the
+//! page when needed, and a find bar.
 //! They share one network session, history and Bitwarden vault.
 
 use std::cell::{Cell, RefCell};
@@ -51,8 +52,6 @@ pub struct Shared {
     vault: Rc<Vault>,
     /// The open windows.
     windows: RefCell<Vec<Weak<Browser>>>,
-    /// Windows opened so far, to give each its own CSS class.
-    windows_opened: Cell<u32>,
     /// The tab being dragged.
     dragged_tab: RefCell<Option<DraggedTab>>,
 }
@@ -116,8 +115,23 @@ impl Shared {
         if let Some(display) = gdk::Display::default() {
             let css = gtk::CssProvider::new();
             css.load_from_data(
-                ".address-button { min-height: 24px; min-width: 24px; padding: 0 4px; }
+                // A compact header bar, holding the tab bar.
+                "headerbar { min-height: 0; }
+                 headerbar > windowhandle > box { padding: 3px 4px; }
+                 headerbar button { min-height: 22px; min-width: 22px; padding: 3px; }
+                 headerbar tabbar .box { background: none; box-shadow: none; padding: 0; }
+                 headerbar tabbar tabbox { min-height: 0; padding: 0; }
+                 headerbar tabbar tab { min-height: 20px; padding: 1px 4px; }
+                 headerbar tabbar tab button.image-button { min-height: 20px; min-width: 20px; padding: 0; }
+                 headerbar tabbar tab indicator { transform: translateY(2px); }
+                 headerbar tabbar .start-action, headerbar tabbar .end-action { padding: 0; }
                  .zoom-pill { border-radius: 999px; padding: 0 8px; }
+                 .address-popup entry {
+                     min-height: 40px;
+                     font-size: 1.1em;
+                     background-color: var(--popover-bg-color);
+                     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25), 0 4px 16px rgba(0, 0, 0, 0.2);
+                 }
                  .tab-drag-icon { border-radius: 8px; padding: 8px 16px; }
                  .tab-drag-icon.hidden { background: none; color: transparent; box-shadow: none; }",
             );
@@ -138,7 +152,6 @@ impl Shared {
                 (!config.ephemeral).then(|| config::data_dir().join("permissions.tsv")),
             )),
             windows: RefCell::default(),
-            windows_opened: Cell::new(0),
             dragged_tab: RefCell::default(),
             config,
         })
@@ -219,18 +232,11 @@ struct Browser {
     find_view: RefCell<Option<webkit6::WebView>>,
     /// Counts find requests, so late results of old ones are ignored.
     find_generation: Cell<u64>,
+    /// Holds the address entry over the page; shown only while it is used.
+    address_popup: adw::Clamp,
     /// Shows the current tab's zoom while it isn't the configured one;
     /// clicking it resets the zoom.
     zoom_button: gtk::Button,
-    /// Mutes the current tab; shown while it plays audio or is muted.
-    audio_button: gtk::Button,
-    address_buttons: gtk::Box,
-    /// Pads the address text so it stops before the buttons.
-    address_css: gtk::CssProvider,
-    /// The padding `address_css` has, to reload it only when it changes.
-    address_padding: Cell<i32>,
-    /// The CSS class `address_css` styles: this window's address entry.
-    address_class: String,
     /// Set while the window closes, as it closes its tabs.
     closing: Cell<bool>,
     /// Set while one of the window's tabs is being dragged. If its last
@@ -258,49 +264,43 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
     // binds the same ones by default.
     tabs.set_shortcuts(adw::TabViewShortcuts::empty());
     let address = gtk::Entry::builder()
-        .hexpand(true)
         .input_purpose(gtk::InputPurpose::Url)
         .placeholder_text("Search or enter address")
         .build();
 
     let reload = button("view-refresh-symbolic", "win.reload", "Reload");
-    address.add_css_class("address");
-    shared.windows_opened.set(shared.windows_opened.get() + 1);
-    let address_class = format!("address-{}", shared.windows_opened.get());
-    address.add_css_class(&address_class);
+    // Floats at the top of the page, over it.
+    let address_popup = adw::Clamp::builder()
+        .child(&address)
+        .maximum_size(640)
+        .valign(gtk::Align::Start)
+        .margin_top(12)
+        .margin_start(12)
+        .margin_end(12)
+        .css_classes(["address-popup"])
+        .visible(false)
+        .build();
 
-    // The zoom and mute buttons sit inside the address entry, so it keeps
-    // its place and size when they appear.
-    let audio_button = button("audio-volume-high-symbolic", "win.mute", "Mute Tab");
-    audio_button.add_css_class("address-button");
     let zoom_button = gtk::Button::builder()
         .action_name("win.zoom-reset")
         .tooltip_text("Reset Zoom")
-        .css_classes(["address-button", "zoom-pill"])
+        .css_classes(["zoom-pill"])
+        .focus_on_click(false)
         .build();
-    let address_buttons = gtk::Box::builder()
-        .halign(gtk::Align::End)
-        .valign(gtk::Align::Center)
-        .margin_end(4)
-        .spacing(2)
-        .build();
-    for b in [&zoom_button, &audio_button] {
-        b.set_focus_on_click(false);
-        b.set_focusable(false);
-    }
-    address_buttons.append(&zoom_button);
-    address_buttons.append(&audio_button);
-    let address_box = gtk::Overlay::builder()
-        .child(&address)
+
+    // The tabs fill the header row. Shown with a single tab too, so that
+    // tab can be dragged.
+    let tab_bar = adw::TabBar::builder()
+        .view(&tabs)
+        .autohide(false)
         .hexpand(true)
         .build();
-    address_box.add_overlay(&address_buttons);
 
-    let header = adw::HeaderBar::builder().title_widget(&address_box).build();
+    let header = adw::HeaderBar::builder().title_widget(&tab_bar).build();
     header.pack_start(&button("go-previous-symbolic", "win.back", "Back"));
     header.pack_start(&button("go-next-symbolic", "win.forward", "Forward"));
     header.pack_start(&reload);
-    header.pack_end(&button("tab-new-symbolic", "win.new-tab", "New Tab"));
+    // pack_end() fills from the right.
     if config.bitwarden.enabled {
         header.pack_end(&button(
             "dialog-password-symbolic",
@@ -308,6 +308,8 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
             "Sync Bitwarden",
         ));
     }
+    header.pack_end(&button("tab-new-symbolic", "win.new-tab", "New Tab"));
+    header.pack_end(&zoom_button);
 
     let find_entry = gtk::SearchEntry::builder()
         .placeholder_text("Find in page")
@@ -332,19 +334,12 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         .build();
     find_bar.connect_entry(&find_entry);
 
+    let page_overlay = gtk::Overlay::builder().child(&tabs).build();
+    page_overlay.add_overlay(&address_popup);
     let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&tabs));
-    let address_css = gtk::CssProvider::new();
-    gtk::style_context_add_provider_for_display(
-        &WidgetExt::display(&toasts),
-        &address_css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    toasts.set_child(Some(&page_overlay));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
-    // Shown with a single tab too, so that tab can be dragged.
-    let tab_bar = adw::TabBar::builder().view(&tabs).autohide(false).build();
-    toolbar.add_top_bar(&tab_bar);
     toolbar.add_bottom_bar(&find_bar);
     toolbar.set_content(Some(&toasts));
 
@@ -383,12 +378,8 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         find_status,
         find_view: RefCell::default(),
         find_generation: Cell::default(),
+        address_popup,
         zoom_button,
-        audio_button,
-        address_buttons,
-        address_css,
-        address_padding: Cell::new(-1),
-        address_class,
         closing: Cell::new(false),
         dragging_tab: Cell::new(false),
         reorder_waiting: Cell::new(false),
@@ -409,7 +400,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         }
     });
     // Leaving the address entry, or Escape in it, drops what was typed and
-    // shows the page's address again. Escape also returns to the page.
+    // hides it. Escape also returns to the page.
     // Switching to another window keeps what was typed: GTK sends the leave
     // then too, with the window already inactive.
     let focus = gtk::EventControllerFocus::new();
@@ -422,7 +413,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
                 .and_downcast::<gtk::Window>()
                 .is_some_and(|w| w.is_active());
             if window_active {
-                browser.show_address();
+                browser.hide_address();
             }
         }
     });
@@ -438,7 +429,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
             if key != gdk::Key::Escape {
                 return glib::Propagation::Proceed;
             }
-            browser.show_address();
+            browser.hide_address();
             browser.with_view(|v| {
                 v.grab_focus();
             });
@@ -474,19 +465,14 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
             }
             browser.find_bar.set_search_mode(false);
             browser.sync();
-            // sync() leaves a focused address entry alone, but what was typed
-            // there belonged to the previous tab.
-            let address = &browser.address;
-            if browser.address_focused() {
-                browser.show_address();
-                // After show_address(): text changes in the focused entry
-                // open the suggestions.
-                browser.completion.hide();
-                if browser.config.select_on_focus.address {
-                    address.select_region(0, -1);
-                } else {
-                    address.set_position(-1);
-                }
+            // The address entry was opened for the previous tab: closing
+            // that tab or switching away closes it too. A new tab opens it
+            // again once selected.
+            if browser.address_popup.is_visible() {
+                browser.hide_address();
+                browser.with_view(|v| {
+                    v.grab_focus();
+                });
             }
         }
     });
@@ -887,10 +873,6 @@ impl Browser {
         while self.tabs.n_pages() > 0 {
             self.tabs.close_page(&self.tabs.nth_page(0));
         }
-        gtk::style_context_remove_provider_for_display(
-            &WidgetExt::display(&self.window),
-            &self.address_css,
-        );
         self.shared
             .windows
             .borrow_mut()
@@ -915,16 +897,14 @@ impl Browser {
                     &b.config.search,
                     &b.config.http_hosts,
                 ));
-                b.address.grab_focus();
+                b.open_address();
             }),
             ("close-tab", |b| {
                 if let Some(page) = b.tabs.selected_page() {
                     b.tabs.close_page(&page);
                 }
             }),
-            ("focus-address", |b| {
-                b.address.grab_focus();
-            }),
+            ("focus-address", |b| b.open_address()),
             ("next-tab", |b| b.select_tab(|i, n| (i + 1) % n)),
             ("previous-tab", |b| b.select_tab(|i, n| (i + n - 1) % n)),
             ("tab-1", |b| b.select_tab(|_, _| 0)),
@@ -1434,6 +1414,23 @@ impl Browser {
         view.set_zoom_level(zoom);
     }
 
+    /// Pops up the address entry, with the current page's address, and
+    /// focuses it.
+    fn open_address(&self) {
+        if !self.address_popup.is_visible() {
+            self.show_address();
+            self.address_popup.set_visible(true);
+        }
+        self.address.grab_focus();
+    }
+
+    /// Hides the address entry, dropping what was typed.
+    fn hide_address(&self) {
+        self.completion.hide();
+        self.address_popup.set_visible(false);
+        self.show_address();
+    }
+
     /// Puts the current page's address in the address entry.
     fn show_address(&self) {
         if let Some(view) = self.current_view() {
@@ -1482,28 +1479,6 @@ impl Browser {
         self.zoom_button.set_label(&format!("{:.0}%", zoom * 100.0));
         self.zoom_button
             .set_visible((zoom - self.config.zoom).abs() > 0.001);
-
-        let muted = view.is_muted();
-        self.audio_button
-            .set_visible(muted || view.is_playing_audio());
-        self.audio_button.set_icon_name(if muted {
-            "audio-volume-muted-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
-        });
-        self.audio_button
-            .set_tooltip_text(Some(if muted { "Unmute Tab" } else { "Mute Tab" }));
-        let padding = self
-            .address_buttons
-            .measure(gtk::Orientation::Horizontal, -1)
-            .1
-            + 8;
-        if self.address_padding.replace(padding) != padding {
-            self.address_css.load_from_data(&format!(
-                "entry.{} {{ padding-right: {padding}px; }}",
-                self.address_class
-            ));
-        }
 
         // Don't overwrite what the user is typing.
         if !self.address_focused() {

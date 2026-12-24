@@ -14,7 +14,7 @@ use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
 use crate::tab::{Context, Event, Script, Tab};
-use crate::{address, web};
+use crate::{address, chromium, web};
 
 /// What a window action does when triggered.
 type Activate = fn(&Rc<Browser>);
@@ -96,6 +96,20 @@ impl Shared {
             config.history_limit,
         )));
 
+        // Without a font resolution from the desktop, WebKit's zoom isn't a
+        // number for all tabs but the first, and their pages stay blank.
+        // GTK's own default then is 96 dpi, given in 1024ths.
+        if let Some(settings) = gtk::Settings::default()
+            && settings.gtk_xft_dpi() <= 0
+        {
+            settings.set_gtk_xft_dpi(96 * 1024);
+        }
+
+        let style = adw::StyleManager::default();
+        style.set_color_scheme(config.color_scheme);
+        // WebKit's pages follow GTK by themselves.
+        style.connect_dark_notify(|_| chromium::set_color_scheme());
+
         if let Some(display) = gdk::Display::default() {
             let css = gtk::CssProvider::new();
             css.load_from_string(
@@ -103,6 +117,7 @@ impl Shared {
                 "headerbar { min-height: 0; }
                  headerbar > windowhandle > box { padding: 3px 4px; }
                  headerbar button { min-height: 22px; min-width: 22px; padding: 3px; }
+                 headerbar .menu-row button { min-height: 24px; padding: 5px 10px; font-weight: normal; }
                  headerbar tabbar .box { background: none; box-shadow: none; padding: 0; }
                  headerbar tabbar tabbox { min-height: 0; padding: 0; }
                  headerbar tabbar tab { min-height: 20px; padding: 1px 4px; }
@@ -617,14 +632,13 @@ impl Menu {
         // Not menu items, as those close the menu.
         let zoom_item = gio::MenuItem::new(None, None);
         zoom_item.set_attribute_value("custom", Some(&"zoom".to_variant()));
+        let scheme_item = gio::MenuItem::new(None, None);
+        scheme_item.set_attribute_value("custom", Some(&"color-scheme".to_variant()));
         let zoom_section = gio::Menu::new();
         zoom_section.append_item(&zoom_item);
+        zoom_section.append_item(&scheme_item);
 
-        let page = section(if config.bitwarden.enabled {
-            &["switch-engine", "fill-login", "fill-totp", "bitwarden-sync", "devtools"]
-        } else {
-            &["switch-engine", "devtools"]
-        });
+        let page = section(&["switch-engine", "devtools"]);
         let model = gio::Menu::new();
         model.append_section(None, &zoom_section);
         model.append_section(
@@ -632,6 +646,12 @@ impl Menu {
             &section(&["new-window", "focus-address", "find", "print"]),
         );
         model.append_section(None, &page);
+        if config.bitwarden.enabled {
+            model.append_section(
+                None,
+                &section(&["fill-login", "fill-totp", "bitwarden-sync"]),
+            );
+        }
 
         let zoom = gtk::Button::builder()
             .action_name("win.zoom-reset")
@@ -639,6 +659,7 @@ impl Menu {
             .width_request(64)
             .build();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.add_css_class("menu-row");
         row.set_margin_start(12);
         row.append(
             &gtk::Label::builder()
@@ -654,6 +675,7 @@ impl Menu {
         }
         let popover = gtk::PopoverMenu::from_model(Some(&model));
         popover.add_child(&row, "zoom");
+        popover.add_child(&color_scheme_row(), "color-scheme");
 
         let (icon, label) = header_look("menu");
         let button = gtk::MenuButton::builder()
@@ -674,6 +696,47 @@ impl Menu {
             self.page.insert(0, Some(label), Some("win.switch-engine"));
         }
     }
+}
+
+/// The menu's row that picks light or dark, for all windows until uberweb
+/// quits: the config sets what it starts with.
+fn color_scheme_row() -> gtk::Box {
+    let style = adw::StyleManager::default();
+    let row = gtk::Box::builder()
+        .homogeneous(true)
+        .css_classes(["linked", "menu-row"])
+        .tooltip_text("Theme, until uberweb quits")
+        .margin_start(6)
+        .margin_end(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .build();
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (scheme, _, label) in config::COLOR_SCHEMES {
+        let choice = gtk::ToggleButton::builder()
+            .label(label)
+            .active(style.color_scheme() == scheme)
+            .build();
+        choice.set_group(first.as_ref());
+        choice.connect_toggled(move |choice| {
+            if choice.is_active() {
+                adw::StyleManager::default().set_color_scheme(scheme);
+            }
+        });
+        // Picked in another window.
+        style.connect_color_scheme_notify(glib::clone!(
+            #[weak]
+            choice,
+            move |style| {
+                if style.color_scheme() == scheme {
+                    choice.set_active(true);
+                }
+            }
+        ));
+        row.append(&choice);
+        first.get_or_insert(choice);
+    }
+    row
 }
 
 /// The icon and label of the header bar button `name`.

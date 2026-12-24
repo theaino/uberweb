@@ -90,7 +90,10 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
 
 ## Browsing
 
-- The menu at the right of the header bar has zoom, New Window, Open Address,
+- `color-scheme` sets light, dark or the system's colors, for the browser and
+  for pages that support both. Theme in the menu changes it for all windows
+  until uberweb quits.
+- The menu at the right of the header bar has zoom, the theme, New Window, Open Address,
   Find in Page, Print, switching engines, Bitwarden and the Web Inspector,
   with their keys. The `buttons` block sets which actions have a button in
   the header bar itself.

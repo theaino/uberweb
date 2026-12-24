@@ -10,6 +10,10 @@ search "https://duckduckgo.com/?q={}"
 // Page zoom for new tabs; 1.0 is 100%. zoom-reset returns to this.
 zoom 1.0
 
+// "light", "dark", or "system" to follow the desktop: for the browser, and
+// for pages that have both. The menu changes it until uberweb quits.
+color-scheme "system"
+
 // #true keeps cookies, site storage, cache and history only until the
 // browser closes. Otherwise they are kept in ~/.local/share/uberweb and
 // ~/.cache/uberweb.

@@ -36,6 +36,14 @@ pub fn count() -> usize {
     VIEWS.with(|v| v.borrow().len())
 }
 
+/// Makes every page light or dark, as uberweb is.
+pub fn set_color_scheme() {
+    let views: Vec<_> = VIEWS.with(|v| v.borrow().values().cloned().collect());
+    for view in views {
+        view.set_color_scheme();
+    }
+}
+
 /// Closes every browser, at shutdown.
 pub fn close_all() {
     let views: Vec<_> = VIEWS.with(|v| v.borrow().values().cloned().collect());
@@ -176,6 +184,42 @@ impl View {
         }
     }
 
+    /// Makes the page light or dark, as uberweb is. Through the developer
+    /// tools' protocol: Chromium's own color scheme doesn't reach pages
+    /// drawn off-screen. It stays set as the page changes.
+    fn set_color_scheme(&self) {
+        let Some(host) = self.host() else { return };
+        let scheme = if adw::StyleManager::default().is_dark() {
+            "dark"
+        } else {
+            "light"
+        };
+        let params = || {
+            let feature = dictionary_value_create()?;
+            let set = |key: &str, value: &str| {
+                feature.set_string(
+                    Some(&CefString::from(key)),
+                    Some(&CefString::from(value)),
+                )
+            };
+            set("name", "prefers-color-scheme");
+            set("value", scheme);
+            let features = list_value_create()?;
+            features.set_dictionary(0, Some(&mut feature.clone()));
+            let params = dictionary_value_create()?;
+            params.set_list(
+                Some(&CefString::from("features")),
+                Some(&mut features.clone()),
+            );
+            Some(params)
+        };
+        host.execute_dev_tools_method(
+            0,
+            Some(&CefString::from("Emulation.setEmulatedMedia")),
+            params().as_mut(),
+        );
+    }
+
     /// Takes `browser` as the view's, once.
     fn attach(&self, browser: Browser) {
         if self.browser.borrow().is_some() {
@@ -186,6 +230,7 @@ impl View {
         let Some(host) = host else { return };
         host.set_zoom_level(zoom_level(self.zoom.get()));
         host.set_audio_muted(self.muted.get() as _);
+        self.set_color_scheme();
         host.was_hidden((!self.surface.is_mapped()) as _);
         host.was_resized();
         if self.surface.has_focus() {

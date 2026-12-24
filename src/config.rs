@@ -160,6 +160,13 @@ const COOKIE_POLICIES: [(CookieAcceptPolicy, &str); 3] = [
     (CookieAcceptPolicy::Never, "never"),
 ];
 
+/// The color schemes, as named in the config and as the menu shows them.
+pub const COLOR_SCHEMES: [(adw::ColorScheme, &str, &str); 3] = [
+    (adw::ColorScheme::Default, "system", "System"),
+    (adw::ColorScheme::ForceLight, "light", "Light"),
+    (adw::ColorScheme::ForceDark, "dark", "Dark"),
+];
+
 /// Which text fields select all their text when focused.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SelectOnFocus {
@@ -350,6 +357,9 @@ pub struct Config {
     pub search: String,
     /// Default page zoom; 1.0 is 100%.
     pub zoom: f64,
+    /// Light or dark, for the browser and the pages. The menu changes it
+    /// until uberweb quits.
+    pub color_scheme: adw::ColorScheme,
     /// Keep cookies, site storage, cache and history only until the browser
     /// closes.
     pub ephemeral: bool,
@@ -391,6 +401,7 @@ impl Default for Config {
             homepage: "https://example.com".to_owned(),
             search: "https://duckduckgo.com/?q={}".to_owned(),
             zoom: 1.0,
+            color_scheme: adw::ColorScheme::Default,
             ephemeral: false,
             history_limit: 10_000,
             autofill: true,
@@ -530,6 +541,11 @@ fn parse(text: &str) -> Result<Config, Error> {
                         "`zoom` must be between 0 and 10",
                     ));
                 }
+            }
+            "color-scheme" => {
+                let value = single_string(node)?;
+                let names = COLOR_SCHEMES.map(|(scheme, name, _)| (scheme, name));
+                config.color_scheme = one_of(node.span().offset(), &value, &names)?;
             }
             "ephemeral" => {
                 config.ephemeral = single_value(node, "#true or #false", KdlValue::as_bool)?
@@ -1219,6 +1235,7 @@ mod tests {
         assert!(message("http-hosts \"10.0.0.0/40\"").contains("prefix length"));
         assert!(message("history-limit -1").contains("whole number"));
         assert!(message("history-limit 1.5").contains("whole number"));
+        assert!(message("color-scheme \"blue\"").contains("\"system\""));
         assert!(message("cookies \"some\"").contains("no-third-party"));
         assert!(message("downloads \"dl\"").contains("absolute"));
         assert!(message("permissions { \"a.test\" camera=\"maybe\" }").contains("allow"));
@@ -1431,6 +1448,15 @@ mod tests {
         assert!(message("engine { widevine \"cdm\" }").contains("absolute"));
         assert!(message("engine { drm-switch 1 }").contains("#true"));
         assert!(message("engine { gecko #true }").contains("unknown"));
+    }
+
+    #[test]
+    fn reads_color_scheme() {
+        let scheme = |text| parse(text).ok().unwrap().color_scheme;
+        assert_eq!(scheme(""), adw::ColorScheme::Default);
+        assert_eq!(scheme("color-scheme \"system\""), adw::ColorScheme::Default);
+        assert_eq!(scheme("color-scheme \"light\""), adw::ColorScheme::ForceLight);
+        assert_eq!(scheme("color-scheme \"dark\""), adw::ColorScheme::ForceDark);
     }
 
     #[test]

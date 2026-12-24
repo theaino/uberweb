@@ -57,6 +57,7 @@ let
     opt s.homepage (v: node "homepage" { args = [ v ]; })
     ++ opt s.search (v: node "search" { args = [ v ]; })
     ++ opt s.zoom (v: node "zoom" { args = [ v ]; })
+    ++ opt s.color-scheme (v: node "color-scheme" { args = [ v ]; })
     ++ opt s.ephemeral (v: node "ephemeral" { args = [ v ]; })
     ++ opt s.history-limit (v: node "history-limit" { args = [ v ]; })
     ++ opt s.autofill (v: node "autofill" { args = [ v ]; })
@@ -162,6 +163,11 @@ in
       homepage = nullOr types.str "Opened at startup when no URL is given, and in new tabs.";
       search = nullOr types.str "Search URL for address-bar text that isn't a URL; `{}` becomes the search terms.";
       zoom = nullOr types.number "Page zoom for new tabs; 1.0 is 100%.";
+      color-scheme = nullOr (types.enum [
+        "system"
+        "light"
+        "dark"
+      ]) "Light, dark or the system's colors, for the browser and for pages that support both.";
       ephemeral = nullOr types.bool "Keep cookies, site storage, cache and history only until the browser closes.";
       history-limit = nullOr types.ints.unsigned "Most visited pages kept for address-bar suggestions; 0 keeps no history.";
       autofill = nullOr types.bool "Complete the address being typed with the best matching visited page.";

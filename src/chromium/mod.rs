@@ -35,7 +35,7 @@ use crate::config::{self, Config, Engine};
 use crate::tab::Context;
 use crate::toasts;
 
-pub use view::View;
+pub use view::{View, set_color_scheme};
 
 /// Where the CEF build is: its resources, locales and libcef.so. Set at
 /// build time, by the flake.

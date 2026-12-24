@@ -63,7 +63,17 @@ struct State {
     progress: f64,
     audible: bool,
     fullscreen: bool,
+    favicon: Option<gdk::Texture>,
+    /// The site the icon is of.
+    favicon_host: String,
+    /// Counts the pages and their icons, so late ones of earlier pages are
+    /// ignored.
+    favicon_for: u32,
 }
+
+/// The largest size to get page icons in: a tab's 16 pixels, on screens
+/// with a scale of up to 4.
+const FAVICON_SIZE: u32 = 64;
 
 pub struct View {
     id: u32,
@@ -232,6 +242,35 @@ impl View {
 
     pub fn title(&self) -> Option<String> {
         Some(self.state.borrow().title.clone())
+    }
+
+    pub fn favicon(&self) -> Option<gdk::Texture> {
+        self.state.borrow().favicon.clone()
+    }
+
+    /// Gets the page's icon: the first of `urls` that works.
+    fn load_favicon(&self, wanted: u32, urls: Vec<String>) {
+        let mut urls = urls.into_iter();
+        let (Some(url), Some(host)) = (urls.next(), self.host()) else {
+            self.set_favicon(None);
+            if let Some(tab) = self.tab.upgrade() {
+                tab.draw_icon(&self.tab_view());
+            }
+            return;
+        };
+        let mut then = Favicon::new(self.id, wanted, urls.collect());
+        host.download_image(
+            Some(&CefString::from(url.as_str())),
+            1,
+            FAVICON_SIZE,
+            0,
+            Some(&mut then),
+        );
+    }
+
+    fn set_favicon(&self, icon: Option<gdk::Texture>) {
+        self.state.borrow_mut().favicon = icon;
+        self.emit(Event::Changed);
     }
 
     pub fn is_loading(&self) -> bool {
@@ -810,6 +849,11 @@ fn is_main(frame: Option<&mut Frame>) -> bool {
     frame.is_some_and(|f| f.is_main() == 1)
 }
 
+/// The strings of a list CEF passes. Takes it: its clones are empty.
+fn strings(list: Option<&mut CefStringList>) -> Vec<String> {
+    list.map(std::mem::take).into_iter().flatten().collect()
+}
+
 fn host_of(url: &str) -> String {
     glib::Uri::parse(url, glib::UriFlags::NONE)
         .ok()
@@ -1010,6 +1054,21 @@ wrap_display_handler! {
             view.emit(Event::Changed);
         }
 
+        fn on_favicon_urlchange(
+            &self,
+            _browser: Option<&mut Browser>,
+            urls: Option<&mut CefStringList>,
+        ) {
+            let Some(view) = view(self.id) else { return };
+            let urls = strings(urls);
+            let wanted = {
+                let mut state = view.state.borrow_mut();
+                state.favicon_for += 1;
+                state.favicon_for
+            };
+            view.load_favicon(wanted, urls);
+        }
+
         fn on_fullscreen_mode_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -1054,6 +1113,41 @@ wrap_display_handler! {
             1
         }
     }
+}
+
+// Takes a page's icon, or tries the `others` if it can't be had.
+wrap_download_image_callback! {
+    struct Favicon {
+        id: u32,
+        wanted: u32,
+        others: Vec<String>,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            let Some(view) = view(self.id) else { return };
+            if view.state.borrow().favicon_for != self.wanted {
+                return;
+            }
+            match image.and_then(|image| texture(image)) {
+                Some(icon) => view.set_favicon(Some(icon)),
+                None => view.load_favicon(self.wanted, self.others.clone()),
+            }
+        }
+    }
+}
+
+fn texture(image: &Image) -> Option<gdk::Texture> {
+    let (mut width, mut height) = (0, 0);
+    let png = image.as_png(1.0, 1, Some(&mut width), Some(&mut height))?;
+    let mut data = vec![0; png.size()];
+    png.data(Some(&mut data), 0);
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()
 }
 
 /// A cursor the page draws itself.
@@ -1116,6 +1210,14 @@ wrap_load_handler! {
             let uri = string(&frame.url());
             {
                 let mut state = view.state.borrow_mut();
+                // Pages of a site mostly share their icon: it stays until
+                // the page has told its own, so it doesn't flicker.
+                let host = host_of(&uri);
+                if state.favicon_host != host {
+                    state.favicon = None;
+                    state.favicon_host = host;
+                }
+                state.favicon_for += 1;
                 state.uri = uri.clone();
                 state.audible = false;
             }
@@ -1682,7 +1784,7 @@ wrap_dialog_handler! {
             let (Some(view), Some(callback)) = (view(self.id), callback) else {
                 return 0;
             };
-            let filters: Vec<String> = accept_filters.map(|f| f.clone().into_iter().collect()).unwrap_or_default();
+            let filters = strings(accept_filters);
             view.choose_files(*mode.as_ref(), opt_string(title), opt_string(default_file_path), filters, callback.clone());
             1
         }
@@ -1705,6 +1807,7 @@ impl View {
         }
         if !filters.is_empty() {
             let filter = gtk::FileFilter::new();
+            filter.set_name(Some(&filters.join(", ")));
             for f in &filters {
                 if let Some(suffix) = f.strip_prefix('.') {
                     filter.add_suffix(suffix);

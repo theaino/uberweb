@@ -22,15 +22,19 @@ use std::pin::Pin;
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use webkit6::{glib, gtk, prelude::*};
+use webkit6::{gdk, glib, gtk, prelude::*};
 
 use crate::chromium;
 use crate::config::{self, Config, Engine};
 use crate::{toasts, web, webkit};
 
+/// Draws icons the engines can't.
+const ICON_JS: &str = include_str!("icon.js");
+
 /// What a tab tells its window.
 pub enum Event {
-    /// Its title, address, loading state, history, zoom or engine changed.
+    /// Its title, address, icon, loading state, history, zoom or engine
+    /// changed.
     Changed,
     /// The page's title changed.
     Title,
@@ -106,6 +110,17 @@ impl Context {
     pub fn engine_for(&self, uri: &str) -> Engine {
         self.chosen(uri).unwrap_or(self.config.engine.default)
     }
+}
+
+/// The icon in icon.js's answer. In Chromium the page could have made it up,
+/// so only what icon.js makes is taken: a PNG of 64 by 64 pixels.
+fn drawn_icon(base64: &str) -> Option<gdk::Texture> {
+    let png = glib::base64_decode(base64);
+    let size = png.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?.get(..8)?;
+    if size != [0, 0, 0, 64, 0, 0, 0, 64] {
+        return None;
+    }
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(png)).ok()
 }
 
 /// The host of an http(s) address, lowercase.
@@ -207,6 +222,8 @@ pub struct Tab {
     forced: Cell<Option<Engine>>,
     /// Whether the page wanting DRM has been told about, so it's told once.
     drm_told: Cell<bool>,
+    /// The page's icon as icon.js drew it, and the page's host.
+    drawn_icon: RefCell<Option<(String, gdk::Texture)>>,
     weak: Weak<Tab>,
 }
 
@@ -237,6 +254,7 @@ impl Tab {
                 by_page: Cell::new(by_page),
                 forced: Cell::new(None),
                 drm_told: Cell::new(false),
+                drawn_icon: RefCell::default(),
                 weak: weak.clone(),
             }
         });
@@ -319,6 +337,36 @@ impl Tab {
             View::Chromium(v) => v.title(),
         }
         .filter(|t| !t.is_empty())
+    }
+
+    /// The page's icon.
+    pub fn favicon(&self) -> Option<gdk::Texture> {
+        let icon = match &*self.view.borrow() {
+            View::WebKit(v) => v.favicon(),
+            View::Chromium(v) => v.favicon(),
+        };
+        icon.or_else(|| {
+            let host = web_host(&self.uri()?)?;
+            let drawn = self.drawn_icon.borrow();
+            drawn.as_ref().filter(|(h, _)| *h == host).map(|(_, icon)| icon.clone())
+        })
+    }
+
+    /// Draws the icon of the page in `from`, which its engine couldn't.
+    pub fn draw_icon(&self, from: &View) {
+        let host = from.uri().and_then(|uri| web_host(&uri));
+        let Some(host) = host.filter(|_| self.shows(from)) else {
+            return;
+        };
+        let png = self.call(ICON_JS, &[]);
+        let (tab, from) = (self.weak.clone(), from.clone());
+        glib::spawn_future_local(async move {
+            let icon = png.await.ok().and_then(|png| drawn_icon(&png));
+            if let Some(tab) = tab.upgrade() {
+                tab.drawn_icon.replace(icon.map(|icon| (host, icon)));
+                tab.emit(&from, Event::Changed);
+            }
+        });
     }
 
     pub fn is_loading(&self) -> bool {

@@ -16,6 +16,9 @@ use crate::{adblock, web};
 /// The script world uberweb's own scripts run in, apart from the page's.
 pub const WORLD: &str = "uberweb";
 
+/// How long after a page loaded WebKit has to get its icon.
+const ICON_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// The web process extension's file name.
 const EXTENSION: &str = "libuberweb_webext.so";
 /// Sent by the extension when a page wants to play DRM video.
@@ -144,6 +147,7 @@ fn connect(ctx: &Rc<Context>, view: &webkit6::WebView, tab: &Weak<Tab>) {
         }
     });
     view.connect_is_loading_notify(emit(|| Event::Changed));
+    view.connect_favicon_notify(emit(|| Event::Changed));
     view.connect_zoom_level_notify(emit(|| Event::Changed));
     view.connect_uri_notify(emit(|| Event::Changed));
     view.connect_estimated_load_progress_notify(emit(|| Event::Changed));
@@ -168,7 +172,19 @@ fn connect(ctx: &Rc<Context>, view: &webkit6::WebView, tab: &Weak<Tab>) {
             let Some(tab) = tab.upgrade() else { return };
             let from = View::WebKit(view.clone());
             match event {
-                LoadEvent::Finished => tab.emit(&from, Event::Finished),
+                LoadEvent::Finished => {
+                    // Unless WebKit gets the icon itself, which it may still
+                    // be doing.
+                    let (tab_ref, view) = (Rc::downgrade(&tab), view.downgrade());
+                    glib::timeout_add_local_once(ICON_WAIT, move || {
+                        if let (Some(tab), Some(view)) = (tab_ref.upgrade(), view.upgrade())
+                            && view.favicon().is_none()
+                        {
+                            tab.draw_icon(&View::WebKit(view));
+                        }
+                    });
+                    tab.emit(&from, Event::Finished);
+                }
                 LoadEvent::Committed => {
                     tab.committed(&from);
                     if let Some(uri) = view.uri() {

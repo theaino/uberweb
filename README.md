@@ -72,10 +72,9 @@ page in WebKit goes to play DRM video, the tab switches to Chromium and
 the site is remembered for it, in `engines.tsv` in the data folder (delete a
 line to forget one; `drm-switch #false` turns this off). Sites that turn
 WebKit away before they ask for DRM, like Netflix, can't be noticed: list them
-in `sites`. Tabs whose page the
-other engine shows have a mark. `switch-engine` (Ctrl+Shift+E) opens the
-current page with the other engine, and keeps the tab in it until it is
-switched back.
+in `sites`. Tabs whose page the other engine shows have a mark next to the
+page's icon. `switch-engine` (Ctrl+Shift+E) opens the current page with the
+other engine, and keeps the tab in it until it is switched back.
 
 A tab switches engines as it goes from one site to another, and Back and
 Forward cross over. Cookies are copied between the engines both ways, so

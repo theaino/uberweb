@@ -496,7 +496,9 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
     });
     // The audio indicator of a tab mutes and unmutes it.
     tabs.connect_indicator_activated(|_, page| {
-        if let Some(tab) = Tab::of(&page.child()) {
+        if let Some(tab) = Tab::of(&page.child())
+            && (tab.is_muted() || tab.is_playing_audio())
+        {
             tab.set_muted(!tab.is_muted());
         }
     });
@@ -1400,7 +1402,7 @@ impl Shared {
                 }
                 return;
             }
-            Event::Audio => sync_audio(page, tab),
+            Event::Audio => sync_indicator(page, tab, self.config.engine.default),
             Event::Committed(uri) => {
                 if ["http:", "https:", "file:"]
                     .iter()
@@ -1626,38 +1628,42 @@ fn select_on_focus(field: &(impl IsA<gtk::Widget> + IsA<gtk::Editable>), select:
 }
 
 /// Shows a speaker on tabs playing audio, and a crossed-out one on muted
-/// tabs, so they can be unmuted.
-fn sync_audio(page: &adw::TabPage, tab: &Tab) {
-    let (icon, tooltip) = if tab.is_muted() {
-        (Some("audio-volume-muted-symbolic"), "Unmute Tab")
+/// tabs, so they can be unmuted. Tabs with neither show the engine's icon
+/// if their page is shown by the engine that isn't the `default`.
+fn sync_indicator(page: &adw::TabPage, tab: &Tab, default: config::Engine) {
+    let engine = tab.engine();
+    let (icon, tooltip, click) = if tab.is_muted() {
+        (Some("audio-volume-muted-symbolic"), "Unmute Tab".to_owned(), true)
     } else if tab.is_playing_audio() {
-        (Some("audio-volume-high-symbolic"), "Mute Tab")
+        (Some("audio-volume-high-symbolic"), "Mute Tab".to_owned(), true)
+    } else if engine != default {
+        (Some(ENGINE_ICON), format!("Shown with {}", engine.title()), false)
     } else {
-        (None, "")
+        (None, String::new(), false)
     };
     page.set_indicator_icon(icon.map(gio::ThemedIcon::new).as_ref());
-    page.set_indicator_tooltip(tooltip);
-    page.set_indicator_activatable(icon.is_some());
+    page.set_indicator_tooltip(&tooltip);
+    page.set_indicator_activatable(click);
 }
 
-/// Updates the tab of `tab`'s page: its title, whether it is loading, and
-/// the icon that marks a page shown by the engine that isn't the `default`.
+/// Updates the tab of `tab`'s page: its title, icons and whether it is
+/// loading.
 fn sync_page(page: &adw::TabPage, tab: &Tab, default: config::Engine) {
     let title = tab_title(tab);
     page.set_title(&title);
     page.set_loading(tab.is_loading());
+    page.set_icon(tab.favicon().as_ref());
     let engine = tab.engine();
     if engine == default {
-        page.set_icon(None::<&gio::Icon>);
         page.set_tooltip("");
     } else {
-        page.set_icon(Some(&gio::ThemedIcon::new(ENGINE_ICON)));
         page.set_tooltip(&format!(
             "{}\n<small>Shown with {}</small>",
             glib::markup_escape_text(&title),
             engine.title()
         ));
     }
+    sync_indicator(page, tab, default);
 }
 
 /// Marks tabs whose page the other engine shows.

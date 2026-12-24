@@ -23,6 +23,10 @@ pub fn session(config: &Config) -> webkit6::NetworkSession {
         let cache = config::cache_dir();
         webkit6::NetworkSession::new(data.to_str(), cache.to_str())
     };
+    if let Some(data) = session.website_data_manager() {
+        // Off by default in WebKitGTK.
+        data.set_favicons_enabled(true);
+    }
     if let Some(cookies) = session.cookie_manager() {
         cookies.set_accept_policy(config.cookies);
         if !config.ephemeral {

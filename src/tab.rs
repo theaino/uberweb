@@ -80,7 +80,7 @@ pub struct Context {
     pub webkit: webkit::Shared,
     pub chromium: chromium::Lazy,
     pub answers: Rc<web::Answers>,
-    choices: Choices,
+    pub choices: Choices,
 }
 
 impl Context {
@@ -713,7 +713,7 @@ impl Tab {
 /// The engine picked for sites at runtime: those whose pages wanted DRM.
 /// Stored as a tab-separated text file, one site per line:
 /// `<host>\t<engine>`. The config's `engine { sites }` overrides it.
-struct Choices {
+pub struct Choices {
     path: Option<PathBuf>,
     choices: RefCell<HashMap<String, Engine>>,
 }
@@ -740,6 +740,25 @@ impl Choices {
             .filter(|(site, _)| config::host_matches(host, site))
             .max_by_key(|(site, _)| site.len())
             .map(|(_, engine)| *engine)
+    }
+
+    /// Every choice, by site.
+    pub fn list(&self) -> Vec<(String, Engine)> {
+        let choices = self.choices.borrow();
+        let mut list: Vec<_> = choices.iter().map(|(s, e)| (s.clone(), *e)).collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    /// Forgets the choice for `site`.
+    pub fn remove(&self, site: &str) -> std::io::Result<()> {
+        self.choices.borrow_mut().remove(site);
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let lines = self.list().into_iter();
+        let text: String = lines.map(|(s, e)| format_choice(&s, e)).collect();
+        web::replace_file(path, &text)
     }
 
     fn set(&self, site: &str, engine: Engine) -> std::io::Result<()> {
@@ -788,6 +807,8 @@ mod tests {
         choices.set("netflix.com", Engine::Chromium).unwrap();
         assert_eq!(choices.get("www.netflix.com"), Some(Engine::Chromium));
         assert_eq!(choices.get("notnetflix.com"), None);
+        choices.remove("netflix.com").unwrap();
+        assert_eq!(choices.get("netflix.com"), None);
     }
 
     #[test]

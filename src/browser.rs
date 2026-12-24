@@ -14,7 +14,7 @@ use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
 use crate::tab::{Context, Event, Script, Tab};
-use crate::{address, chromium, web};
+use crate::{address, chromium, storage, toasts, web};
 
 /// What a window action does when triggered.
 type Activate = fn(&Rc<Browser>);
@@ -40,6 +40,8 @@ pub struct Shared {
     vault: Rc<Vault>,
     /// The open windows.
     windows: RefCell<Vec<Weak<Browser>>>,
+    /// The storage window, if it is open.
+    storage: glib::WeakRef<adw::Window>,
     /// The tab being dragged.
     dragged_tab: RefCell<Option<DraggedTab>>,
 }
@@ -158,6 +160,7 @@ impl Shared {
             ctx,
             history,
             windows: RefCell::default(),
+            storage: glib::WeakRef::new(),
             dragged_tab: RefCell::default(),
             config,
         })
@@ -202,17 +205,45 @@ impl Shared {
             .find(|b| b.window.upcast_ref::<gtk::Root>() == &root)
     }
 
+    /// Shows the storage window, over `browser`'s: there is one at most.
+    fn open_storage(self: &Rc<Self>, browser: &Browser) {
+        if let Some(window) = self.storage.upgrade() {
+            window.close();
+        }
+        let shared = Rc::downgrade(self);
+        let open = move |uri: &str| {
+            if let Some(shared) = shared.upgrade()
+                && let Some(browser) = shared.last_window()
+            {
+                browser.open_tab(uri, None, true);
+                browser.window.present();
+            }
+        };
+        let window = storage::window(self.ctx.clone(), self.history.clone(), open);
+        window.set_transient_for(Some(&browser.window));
+        window.set_destroy_with_parent(true);
+        self.storage.set(Some(&window));
+        window.present();
+    }
+
+    /// The browser window used last.
+    fn last_window(&self) -> Option<Rc<Browser>> {
+        // The storage window can be the active one, over its browser's.
+        let active = toasts::active_window()?;
+        let over = active.transient_for();
+        let windows = self.windows.borrow();
+        let open = || windows.iter().filter_map(Weak::upgrade);
+        [Some(active), over]
+            .into_iter()
+            .flatten()
+            .find_map(|w| open().find(|b| b.window.upcast_ref::<gtk::Window>() == &w))
+            .or_else(|| open().next_back())
+    }
+
     /// Opens `uris` in new tabs of the window used last, the first of them
     /// selected, or in a new window when none is open.
     pub fn open_tabs(self: &Rc<Self>, app: &adw::Application, uris: &[String]) {
-        let last = app.active_window();
-        let browser = self
-            .windows
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|b| Some(b.window.upcast_ref::<gtk::Window>()) == last.as_ref());
-        match browser {
+        match self.last_window() {
             Some(browser) => {
                 browser.open_uris(uris);
                 browser.window.present();
@@ -638,7 +669,7 @@ impl Menu {
         zoom_section.append_item(&zoom_item);
         zoom_section.append_item(&scheme_item);
 
-        let page = section(&["switch-engine", "devtools"]);
+        let page = section(&["switch-engine", "devtools", "storage"]);
         let model = gio::Menu::new();
         model.append_section(None, &zoom_section);
         model.append_section(
@@ -1229,6 +1260,7 @@ impl Browser {
                 Some(tab) => b.vault.sync(&tab.widget()),
                 None => b.vault.sync(&b.window),
             }),
+            ("storage", |b| b.shared.open_storage(b)),
             ("devtools", |b| b.with_tab(|t| t.toggle_devtools())),
         ];
         for &(name, activate) in custom {

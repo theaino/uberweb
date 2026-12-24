@@ -93,8 +93,15 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
 - `color-scheme` sets light, dark or the system's colors, for the browser and
   for pages that support both. Theme in the menu changes it for all windows
   until uberweb quits.
+- `storage` (Ctrl+Shift+Delete), also in the menu, opens a window with what
+  uberweb keeps, to look through and delete: the history, the answers to
+  permission requests (which can be changed there) with the sites remembered
+  for an engine, cookies and other site data, and the cache. Sites are
+  cleared in both engines. While Chromium runs, it can only clear sites
+  uberweb knows of, from its profile, the history and the cookies; clear all
+  site data before it is used to be sure of the rest.
 - The menu at the right of the header bar has zoom, the theme, New Window, Open Address,
-  Find in Page, Print, switching engines, Bitwarden and the Web Inspector,
+  Find in Page, Print, switching engines, Bitwarden, the Web Inspector and Storage,
   with their keys. The `buttons` block sets which actions have a button in
   the header bar itself.
 - Cookies, site storage and the cache persist (unless `ephemeral #true`);

@@ -20,8 +20,9 @@ struct Entry {
 
 pub struct History {
     entries: HashMap<String, Entry>,
-    /// `None` keeps the history in memory only.
-    file: Option<File>,
+    /// Where it is stored, and the file open for appending; `None` keeps
+    /// the history in memory only.
+    file: Option<(PathBuf, File)>,
     /// Most pages kept; the least recently visited are dropped first.
     limit: usize,
 }
@@ -34,6 +35,14 @@ impl Default for History {
             limit: usize::MAX,
         }
     }
+}
+
+/// A visited page.
+pub struct Page {
+    pub uri: String,
+    pub title: String,
+    /// When it was last visited, in seconds since 1970.
+    pub last: u64,
 }
 
 pub struct Match {
@@ -78,23 +87,54 @@ impl History {
         }
         prune(&mut entries, limit);
 
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension("tmp");
-        let mut out = BufWriter::new(File::create(&temp)?);
-        for (uri, entry) in &entries {
-            writeln!(out, "{}", format_line(uri, entry))?;
-        }
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&temp, path)?;
-
-        let file = OpenOptions::new().append(true).open(path)?;
+        let file = write(path, &entries)?;
         Ok(History {
             entries,
-            file: Some(file),
+            file: Some((path.to_owned(), file)),
             limit,
         })
+    }
+
+    /// The pages whose URI or title contains every word of `query`, the
+    /// last visited first.
+    pub fn recent(&self, query: &str) -> Vec<Page> {
+        let query = query.to_lowercase();
+        let mut pages: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(uri, entry)| {
+                let (uri, title) = (uri.to_lowercase(), entry.title.to_lowercase());
+                query
+                    .split_whitespace()
+                    .all(|w| uri.contains(w) || title.contains(w))
+            })
+            .map(|(uri, entry)| Page {
+                uri: uri.clone(),
+                title: entry.title.clone(),
+                last: entry.last,
+            })
+            .collect();
+        pages.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.uri.cmp(&b.uri)));
+        pages
+    }
+
+    /// Forgets the page at `uri`.
+    pub fn remove(&mut self, uri: &str) -> std::io::Result<()> {
+        self.entries.remove(uri);
+        self.rewrite()
+    }
+
+    /// Forgets every page.
+    pub fn clear(&mut self) -> std::io::Result<()> {
+        self.entries.clear();
+        self.rewrite()
+    }
+
+    fn rewrite(&mut self) -> std::io::Result<()> {
+        if let Some((path, file)) = &mut self.file {
+            *file = write(path, &self.entries)?;
+        }
+        Ok(())
     }
 
     /// Records a visit to `uri`.
@@ -130,7 +170,7 @@ impl History {
         if self.limit == 0 {
             return;
         }
-        if let Some(file) = &mut self.file
+        if let Some((_, file)) = &mut self.file
             && let Err(e) = writeln!(file, "{}", format_line(&uri, &record))
         {
             eprintln!("uberweb: can't write history: {e}");
@@ -187,6 +227,21 @@ impl History {
             })
             .collect()
     }
+}
+
+/// Replaces the file at `path` with `entries`, and opens it for appending.
+fn write(path: &Path, entries: &HashMap<String, Entry>) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("tmp");
+    let mut out = BufWriter::new(File::create(&temp)?);
+    for (uri, entry) in entries {
+        writeln!(out, "{}", format_line(uri, entry))?;
+    }
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    std::fs::rename(&temp, path)?;
+    OpenOptions::new().append(true).open(path)
 }
 
 /// `uri` without its query string and fragment:
@@ -384,6 +439,18 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("\t2\thttps://a.test/\tA"));
         assert_eq!(history.search("a.test", 1)[0].title, "A");
+
+        let mut history = history;
+        history.visit("https://b.test/", "B");
+        history.remove("https://a.test/").unwrap();
+        history.visit("https://c.test/", "C");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("a.test") && text.contains("b.test") && text.contains("c.test"));
+        assert_eq!(history.recent("").len(), 2);
+        assert_eq!(history.recent("B test")[0].uri, "https://b.test/");
+        history.clear().unwrap();
+        assert!(history.recent("").is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

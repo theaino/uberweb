@@ -9,6 +9,7 @@ mod chromium;
 mod completion;
 mod config;
 mod history;
+mod storage;
 mod tab;
 mod toasts;
 mod web;

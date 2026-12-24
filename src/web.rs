@@ -174,8 +174,33 @@ impl Answers {
             .copied()
     }
 
+    /// Every answer, by host.
+    pub fn list(&self) -> Vec<(String, Permission, bool)> {
+        let mut answers: Vec<_> = self
+            .answers
+            .borrow()
+            .iter()
+            .map(|((host, permission), allow)| (host.clone(), *permission, *allow))
+            .collect();
+        answers.sort_by(|a, b| (&a.0, a.1.name()).cmp(&(&b.0, b.1.name())));
+        answers
+    }
+
+    /// Forgets an answer, so the site asks again.
+    pub fn remove(&self, host: &str, permission: Permission) -> std::io::Result<()> {
+        self.answers
+            .borrow_mut()
+            .remove(&(host.to_owned(), permission));
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let lines = self.list().into_iter();
+        let text: String = lines.map(|(h, p, allow)| format_answer(&h, p, allow)).collect();
+        replace_file(path, &text)
+    }
+
     /// Remembers an answer, and saves it unless kept in memory.
-    fn set(&self, host: &str, permission: Permission, allow: bool) -> std::io::Result<()> {
+    pub fn set(&self, host: &str, permission: Permission, allow: bool) -> std::io::Result<()> {
         self.answers
             .borrow_mut()
             .insert((host.to_owned(), permission), allow);
@@ -191,6 +216,13 @@ impl Answers {
             .open(path)?;
         file.write_all(format_answer(host, permission, allow).as_bytes())
     }
+}
+
+/// Replaces the file at `path`, whole or not at all.
+pub fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, path)
 }
 
 fn format_answer(host: &str, permission: Permission, allow: bool) -> String {

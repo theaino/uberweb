@@ -82,9 +82,9 @@ pub fn set_preferences(config: &Config) {
     let Some(context) = request_context_get_global_context() else {
         return;
     };
-    let set = |name: &str, value: i32| {
+    let set = |name: &str, fill: &dyn Fn(&Value)| {
         let Some(v) = value_create() else { return };
-        v.set_int(value);
+        fill(&v);
         if let Err(error) = set_preference(&context, name, &v) {
             eprintln!("uberweb: Chromium preference {name}: {error}");
         }
@@ -95,8 +95,16 @@ pub fn set_preferences(config: &Config) {
         CookieAcceptPolicy::NoThirdParty => (1, 1),
         _ => (0, 1),
     };
-    set("profile.cookie_controls_mode", controls);
-    set("profile.default_content_setting_values.cookies", cookies);
+    set("profile.cookie_controls_mode", &|v| {
+        v.set_int(controls);
+    });
+    set("profile.default_content_setting_values.cookies", &|v| {
+        v.set_int(cookies);
+    });
+    // uberweb has its own history, which can be cleared.
+    set("history.saving_disabled", &|v| {
+        v.set_bool(1);
+    });
 }
 
 /// Sets the preference `name` of `context` to `value`. Through the C

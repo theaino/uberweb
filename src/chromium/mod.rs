@@ -19,6 +19,7 @@ mod cookies;
 mod input;
 mod net;
 mod renderer;
+mod storage;
 mod surface;
 mod view;
 
@@ -160,6 +161,7 @@ fn start(config: Rc<Config>, ctx: &Context) -> Result<Rc<Started>, String> {
 
     if !temporary {
         forget_permissions(&root.join("Default/Preferences"));
+        storage::forget_history(&root.join("Default"));
     }
 
     net::configure(&config.adblock);
@@ -310,7 +312,7 @@ pub fn shutdown() {
         std::thread::sleep(Duration::from_millis(2));
     }
     view::close_all();
-    while view::count() > 0 && Instant::now() < deadline {
+    while view::count() + storage::open_browsers() > 0 && Instant::now() < deadline {
         main.iteration(false);
         app::work();
         std::thread::sleep(Duration::from_millis(2));

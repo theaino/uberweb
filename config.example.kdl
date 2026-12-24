@@ -58,7 +58,7 @@ find {
 // The header bar's buttons, left (`start`) and right (`end`) of the tabs, from
 // left to right. "menu" holds the actions without a button here by default.
 // Available: menu, back, forward, reload, new-window, new-tab, focus-address,
-// find, print, zoom-in, zoom-out, mute, switch-engine, devtools, and with
+// find, print, zoom-in, zoom-out, mute, switch-engine, devtools, storage, and with
 // Bitwarden enabled fill-login, fill-totp, bitwarden-sync. `end` without a
 // value leaves that side empty.
 buttons {
@@ -216,4 +216,6 @@ keys {
     // Opens the page with the other engine; the tab stays in it until
     // switched back.
     switch-engine "<Control><Shift>e"
+    // Opens the window with the history, permissions, site data and cache.
+    storage "<Control><Shift>Delete"
 }

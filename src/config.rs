@@ -52,6 +52,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("bitwarden-sync", &["<Control><Shift>y"]),
     ("devtools", &["F12", "<Control><Shift>i"]),
     ("switch-engine", &["<Control><Shift>e"]),
+    ("storage", &["<Control><Shift>Delete"]),
 ];
 
 /// What the header bar can have buttons for: actions, and the menu, as
@@ -74,6 +75,7 @@ pub const HEADER_BUTTONS: &[(&str, &str, &str)] = &[
     ("fill-totp", "security-high-symbolic", "Fill 2FA Code"),
     ("bitwarden-sync", "mail-send-receive-symbolic", "Sync Bitwarden"),
     ("devtools", "utilities-terminal-symbolic", "Web Inspector"),
+    ("storage", "drive-harddisk-symbolic", "Storage"),
 ];
 
 /// The header bar's buttons on each side of the tabs, from left to right,

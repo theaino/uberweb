@@ -70,6 +70,13 @@ let
           ++ opt s.find.current (c: node "current" { props = colors c; });
       }
     )
+    ++ (
+      let
+        children =
+          opt s.buttons.start (v: node "start" { args = v; }) ++ opt s.buttons.end (v: node "end" { args = v; });
+      in
+      lib.optional (children != [ ]) (node "buttons" { inherit children; })
+    )
     ++ opt s.cookies (v: node "cookies" { args = [ v ]; })
     ++ opt s.downloads (v: node "downloads" { args = [ v ]; })
     ++ (
@@ -172,6 +179,16 @@ in
       find = {
         match = nullOr colorsType "Highlight of every find-in-page match.";
         current = nullOr colorsType "Highlight of the match Next and Previous are at.";
+      };
+      buttons = {
+        start = nullOr (types.listOf types.str) ''
+          The header bar's buttons left of the tabs, from left to right. See
+          config.example.kdl for the names; `[ ]` for none.
+        '';
+        end = nullOr (types.listOf types.str) ''
+          The header bar's buttons right of the tabs, from left to right, like
+          `[ "switch-engine" "new-tab" "menu" ]`; `[ ]` for none.
+        '';
       };
       cookies = nullOr (types.enum [
         "always"

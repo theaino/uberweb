@@ -54,6 +54,45 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("switch-engine", &["<Control><Shift>e"]),
 ];
 
+/// What the header bar can have buttons for: actions, and the menu, as
+/// `(name, icon, label)`. The names are used in the config's `buttons` block.
+pub const HEADER_BUTTONS: &[(&str, &str, &str)] = &[
+    ("menu", "open-menu-symbolic", "Menu"),
+    ("back", "go-previous-symbolic", "Back"),
+    ("forward", "go-next-symbolic", "Forward"),
+    ("reload", "view-refresh-symbolic", "Reload"),
+    ("new-window", "window-new-symbolic", "New Window"),
+    ("new-tab", "tab-new-symbolic", "New Tab"),
+    ("focus-address", "document-edit-symbolic", "Open Address"),
+    ("find", "edit-find-symbolic", "Find in Page"),
+    ("print", "printer-symbolic", "Print"),
+    ("zoom-in", "zoom-in-symbolic", "Zoom In"),
+    ("zoom-out", "zoom-out-symbolic", "Zoom Out"),
+    ("mute", "audio-volume-muted-symbolic", "Mute or Unmute Tab"),
+    ("switch-engine", "web-browser-symbolic", "Switch Engine"),
+    ("fill-login", "dialog-password-symbolic", "Fill Login"),
+    ("fill-totp", "security-high-symbolic", "Fill 2FA Code"),
+    ("bitwarden-sync", "mail-send-receive-symbolic", "Sync Bitwarden"),
+    ("devtools", "utilities-terminal-symbolic", "Web Inspector"),
+];
+
+/// The header bar's buttons on each side of the tabs, from left to right,
+/// as names in [`HEADER_BUTTONS`]: the config's `buttons` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeaderButtons {
+    pub start: Vec<&'static str>,
+    pub end: Vec<&'static str>,
+}
+
+impl Default for HeaderButtons {
+    fn default() -> Self {
+        Self {
+            start: vec!["back", "forward", "reload"],
+            end: vec!["new-tab", "fill-login", "menu"],
+        }
+    }
+}
+
 /// A mouse button, with the modifiers held while clicking it, bound to an action.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ButtonBinding {
@@ -224,6 +263,13 @@ impl Engine {
         Self::ALL.iter().find(|(e, _)| *e == self).unwrap().1
     }
 
+    pub fn other(self) -> Self {
+        match self {
+            Self::WebKit => Self::Chromium,
+            Self::Chromium => Self::WebKit,
+        }
+    }
+
     /// The name shown to people.
     pub fn title(self) -> &'static str {
         match self {
@@ -330,6 +376,7 @@ pub struct Config {
     pub adblock: Adblock,
     pub bitwarden: Bitwarden,
     pub engine: Engines,
+    pub header: HeaderButtons,
     /// Text fields that select all their text when focused.
     pub select_on_focus: SelectOnFocus,
     /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
@@ -361,6 +408,7 @@ impl Default for Config {
             adblock: Adblock::default(),
             bitwarden: Bitwarden::default(),
             engine: Engines::default(),
+            header: HeaderButtons::default(),
             select_on_focus: SelectOnFocus {
                 address: true,
                 find: true,
@@ -525,6 +573,7 @@ fn parse(text: &str) -> Result<Config, Error> {
             "adblock" => parse_adblock(node, &mut config.adblock)?,
             "bitwarden" => parse_bitwarden(node, &mut config.bitwarden)?,
             "engine" => parse_engine(node, &mut config.engine)?,
+            "buttons" => parse_buttons(node, &mut config.header)?,
             "select-on-focus" => {
                 let mut fields = SelectOnFocus::default();
                 for name in strings(node)? {
@@ -868,6 +917,44 @@ fn parse_engine(node: &KdlNode, engines: &mut Engines) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `buttons { start "<name>"...; end "<name>"... }`.
+/// A side that isn't given keeps its default.
+fn parse_buttons(node: &KdlNode, header: &mut HeaderButtons) -> Result<(), Error> {
+    let known: Vec<_> = HEADER_BUTTONS.iter().map(|(n, _, _)| (*n, *n)).collect();
+    let mut seen = HashSet::new();
+    for child in block(node)?.nodes() {
+        let offset = child.span().offset();
+        let name = child.name().value();
+        let side = match name {
+            "start" => &mut header.start,
+            "end" => &mut header.end,
+            _ => {
+                return Err(error(
+                    offset,
+                    format!("unknown `buttons` setting `{name}`; known: start, end"),
+                ));
+            }
+        };
+        if !seen.insert(name) {
+            return Err(error(offset, format!("`{name}` is set twice")));
+        }
+        *side = strings(child)?
+            .iter()
+            .map(|button| one_of(offset, button, &known))
+            .collect::<Result<_, _>>()?;
+    }
+    let mut listed = HashSet::new();
+    match header.start.iter().chain(&header.end).find(|b| !listed.insert(**b)) {
+        Some(twice) => Err(error(
+            node.span().offset(),
+            format!(
+                "the `{twice}` button is there twice; a side that isn't set has its default buttons"
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `bitwarden { enabled #true|#false; command "<bw>"; hint #true|#false;
@@ -1344,6 +1431,35 @@ mod tests {
         assert!(message("engine { widevine \"cdm\" }").contains("absolute"));
         assert!(message("engine { drm-switch 1 }").contains("#true"));
         assert!(message("engine { gecko #true }").contains("unknown"));
+    }
+
+    #[test]
+    fn reads_buttons() {
+        let config = parse("buttons { end \"switch-engine\" \"menu\" }").ok().unwrap();
+        assert_eq!(config.header.start, HeaderButtons::default().start);
+        assert_eq!(config.header.end, ["switch-engine", "menu"]);
+        let config = parse("buttons { start; end }").ok().unwrap();
+        assert!(config.header.start.is_empty() && config.header.end.is_empty());
+        assert!(message("buttons { end \"tab-1\" }").contains("\"menu\""));
+        assert!(message("buttons { end \"back\" }").contains("twice"));
+        assert!(message("buttons { end; end }").contains("twice"));
+        assert!(message("buttons { middle }").contains("unknown"));
+        for (name, _, _) in HEADER_BUTTONS {
+            assert!(*name == "menu" || ACTIONS.iter().any(|(a, _)| a == name));
+        }
+    }
+
+    #[test]
+    fn example_buttons_are_the_default() {
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let mut header = HeaderButtons {
+            start: Vec::new(),
+            end: Vec::new(),
+        };
+        parse_buttons(document.get("buttons").unwrap(), &mut header)
+            .map_err(|e| e.message)
+            .unwrap();
+        assert_eq!(header, HeaderButtons::default());
     }
 
     #[test]

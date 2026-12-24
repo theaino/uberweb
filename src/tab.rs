@@ -474,10 +474,7 @@ impl Tab {
             );
             return;
         }
-        let engine = match self.engine() {
-            Engine::WebKit => Engine::Chromium,
-            Engine::Chromium => Engine::WebKit,
-        };
+        let engine = self.engine().other();
         self.forced
             .set((self.ctx.engine_for(&uri) != engine).then_some(engine));
         self.switch(engine, &uri);
@@ -670,7 +667,10 @@ impl Tab {
     }
 
     pub fn print(&self, window: &gtk::Window) {
-        match &*self.view.borrow() {
+        // The dialog runs its own loop, in which the tab may switch engines:
+        // the view can't stay borrowed.
+        let view = self.view.borrow().clone();
+        match &view {
             View::WebKit(v) => {
                 webkit6::PrintOperation::new(v).run_dialog(Some(window));
             }

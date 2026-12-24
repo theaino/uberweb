@@ -216,7 +216,9 @@ struct Browser {
     tabs: adw::TabView,
     address: gtk::Entry,
     completion: Rc<Completion>,
-    reload: gtk::Button,
+    /// The header bar's buttons, by the name of their action.
+    buttons: Vec<(&'static str, gtk::Button)>,
+    menu: Menu,
     back: gio::SimpleAction,
     forward: gio::SimpleAction,
     find_bar: gtk::SearchBar,
@@ -262,35 +264,6 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         .placeholder_text("Search or enter address")
         .build();
 
-    let reload = button("view-refresh-symbolic", "win.reload", "Reload");
-    // Clicking with the `hard-reload-click` modifiers reloads past the
-    // cache. Capture phase, so the button's own click, which would also
-    // reload, never starts.
-    let hard_click = gtk::GestureClick::builder()
-        .button(gdk::BUTTON_PRIMARY)
-        .propagation_phase(gtk::PropagationPhase::Capture)
-        .build();
-    hard_click.connect_pressed({
-        let modifiers = config.hard_reload_click;
-        move |click, _, _, _| {
-            let held = click.current_event_state() & gtk::accelerator_get_default_mod_mask();
-            let Some(button) = click.widget() else {
-                return;
-            };
-            let reloading = button
-                .downcast_ref::<gtk::Button>()
-                .and_then(|b| b.action_name())
-                .as_deref()
-                == Some("win.reload");
-            if modifiers != Some(held) || !reloading {
-                click.set_state(gtk::EventSequenceState::Denied);
-                return;
-            }
-            click.set_state(gtk::EventSequenceState::Claimed);
-            let _ = button.activate_action("win.hard-reload", None);
-        }
-    });
-    reload.add_controller(hard_click);
     // Floats at the top of the page, over it.
     let address_popup = adw::Clamp::builder()
         .child(&address)
@@ -319,18 +292,27 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         .build();
 
     let header = adw::HeaderBar::builder().title_widget(&tab_bar).build();
-    header.pack_start(&button("go-previous-symbolic", "win.back", "Back"));
-    header.pack_start(&button("go-next-symbolic", "win.forward", "Forward"));
-    header.pack_start(&reload);
-    // pack_end() fills from the right.
-    if config.bitwarden.enabled {
-        header.pack_end(&button(
-            "dialog-password-symbolic",
-            "win.bitwarden-sync",
-            "Sync Bitwarden",
-        ));
+    let menu = Menu::new(&config);
+    let mut buttons = Vec::new();
+    let mut add = |name: &'static str| -> gtk::Widget {
+        if name == "menu" {
+            return menu.button.clone().upcast();
+        }
+        let button = header_button(name);
+        if name == "reload" {
+            hard_reload_on_click(&button, config.hard_reload_click);
+        }
+        buttons.push((name, button.clone()));
+        button.upcast()
+    };
+    let usable = |name: &&&'static str| config.bitwarden.enabled || !is_bitwarden(name);
+    for name in config.header.start.iter().filter(usable) {
+        header.pack_start(&add(name));
     }
-    header.pack_end(&button("tab-new-symbolic", "win.new-tab", "New Tab"));
+    // pack_end() fills from the right.
+    for name in config.header.end.iter().rev().filter(usable) {
+        header.pack_end(&add(name));
+    }
     header.pack_end(&zoom_button);
 
     let find_entry = gtk::SearchEntry::builder()
@@ -392,7 +374,8 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         toolbar,
         tabs: tabs.clone(),
         address: address.clone(),
-        reload,
+        buttons,
+        menu,
         back: gio::SimpleAction::new("back", None),
         forward: gio::SimpleAction::new("forward", None),
         find_bar: find_bar.clone(),
@@ -457,6 +440,38 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         }
     });
     address.add_controller(keys);
+    // Focus going to the menu doesn't hide the address entry: the window is
+    // inactive then too.
+    browser.menu.button.connect_active_notify({
+        let browser = Rc::downgrade(&browser);
+        move |button| {
+            if let Some(browser) = browser.upgrade()
+                && button.is_active()
+                && browser.address_popup.is_visible()
+            {
+                browser.hide_address();
+            }
+        }
+    });
+    // Closing the menu returns to the page, unless the item chosen focused
+    // something else, like the find entry.
+    if let Some(popover) = browser.menu.button.popover() {
+        popover.connect_closed({
+            let browser = Rc::downgrade(&browser);
+            move |_| {
+                let browser = browser.clone();
+                // After the item's action, and GTK's own moving of the focus.
+                glib::idle_add_local_once(move || {
+                    if let Some(browser) = browser.upgrade()
+                        && gtk::prelude::GtkWindowExt::focus(&browser.window)
+                            .is_none_or(|f| f.is_ancestor(&browser.menu.button))
+                    {
+                        browser.focus_page();
+                    }
+                });
+            }
+        });
+    }
     tabs.connect_selected_page_notify({
         let browser = browser.clone();
         move |tabs| {
@@ -577,6 +592,135 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
     browser.open_uris(uris);
     window.present();
     browser
+}
+
+/// The menu with the actions that have no button of their own. Its items
+/// show their keys.
+struct Menu {
+    button: gtk::MenuButton,
+    /// Shows the current tab's zoom, between the buttons that change it.
+    zoom: gtk::Button,
+    /// The section that starts with the item to switch engines.
+    page: gio::Menu,
+}
+
+impl Menu {
+    fn new(config: &Config) -> Self {
+        let section = |names: &[&str]| {
+            let section = gio::Menu::new();
+            for name in names {
+                let (_, label) = header_look(name);
+                section.append(Some(label), Some(&format!("win.{name}")));
+            }
+            section
+        };
+        // Not menu items, as those close the menu.
+        let zoom_item = gio::MenuItem::new(None, None);
+        zoom_item.set_attribute_value("custom", Some(&"zoom".to_variant()));
+        let zoom_section = gio::Menu::new();
+        zoom_section.append_item(&zoom_item);
+
+        let page = section(if config.bitwarden.enabled {
+            &["switch-engine", "fill-login", "fill-totp", "bitwarden-sync", "devtools"]
+        } else {
+            &["switch-engine", "devtools"]
+        });
+        let model = gio::Menu::new();
+        model.append_section(None, &zoom_section);
+        model.append_section(
+            None,
+            &section(&["new-window", "focus-address", "find", "print"]),
+        );
+        model.append_section(None, &page);
+
+        let zoom = gtk::Button::builder()
+            .action_name("win.zoom-reset")
+            .tooltip_text("Reset Zoom")
+            .width_request(64)
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.set_margin_start(12);
+        row.append(
+            &gtk::Label::builder()
+                .label("Zoom")
+                .xalign(0.0)
+                .hexpand(true)
+                .build(),
+        );
+        let (zoom_out, zoom_in) = (header_button("zoom-out"), header_button("zoom-in"));
+        for button in [&zoom_out, &zoom, &zoom_in] {
+            button.add_css_class("flat");
+            row.append(button);
+        }
+        let popover = gtk::PopoverMenu::from_model(Some(&model));
+        popover.add_child(&row, "zoom");
+
+        let (icon, label) = header_look("menu");
+        let button = gtk::MenuButton::builder()
+            .icon_name(icon)
+            .tooltip_text(label)
+            .popover(&popover)
+            .build();
+        Self { button, zoom, page }
+    }
+
+    /// Names the engine that switching goes to.
+    fn set_switch_label(&self, label: &str) {
+        let shown = self
+            .page
+            .item_attribute_value(0, "label", Some(glib::VariantTy::STRING));
+        if shown.as_ref().and_then(|l| l.str()) != Some(label) {
+            self.page.remove(0);
+            self.page.insert(0, Some(label), Some("win.switch-engine"));
+        }
+    }
+}
+
+/// The icon and label of the header bar button `name`.
+fn header_look(name: &str) -> (&'static str, &'static str) {
+    config::HEADER_BUTTONS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, icon, label)| (*icon, *label))
+        .expect("a header bar button")
+}
+
+fn header_button(name: &str) -> gtk::Button {
+    let (icon, label) = header_look(name);
+    button(icon, &format!("win.{name}"), label)
+}
+
+/// Whether the action `name` does nothing without Bitwarden.
+fn is_bitwarden(name: &str) -> bool {
+    name.starts_with("fill-") || name.starts_with("bitwarden-")
+}
+
+/// Makes clicking the reload button with `modifiers` reload past the cache.
+/// Capture phase, so the button's own click, which would also reload, never
+/// starts.
+fn hard_reload_on_click(reload: &gtk::Button, modifiers: Option<gdk::ModifierType>) {
+    let click = gtk::GestureClick::builder()
+        .button(gdk::BUTTON_PRIMARY)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    click.connect_pressed(move |click, _, _, _| {
+        let held = click.current_event_state() & gtk::accelerator_get_default_mod_mask();
+        let Some(button) = click.widget() else {
+            return;
+        };
+        let reloading = button
+            .downcast_ref::<gtk::Button>()
+            .and_then(|b| b.action_name())
+            .as_deref()
+            == Some("win.reload");
+        if modifiers != Some(held) || !reloading {
+            click.set_state(gtk::EventSequenceState::Denied);
+            return;
+        }
+        click.set_state(gtk::EventSequenceState::Claimed);
+        let _ = button.activate_action("win.hard-reload", None);
+    });
+    reload.add_controller(click);
 }
 
 fn button(icon: &str, action: &str, tooltip: &str) -> gtk::Button {
@@ -1029,7 +1173,7 @@ impl Browser {
             let browser = self.clone();
             action.connect_activate(move |_, _| activate(&browser));
             // Disabled, the keys go to the page as if unbound.
-            if name.starts_with("fill-") || name.starts_with("bitwarden-") {
+            if is_bitwarden(name) {
                 action.set_enabled(self.config.bitwarden.enabled);
             }
             self.window.add_action(&action);
@@ -1363,12 +1507,24 @@ impl Browser {
         } else {
             ("view-refresh-symbolic", "win.reload", "Reload")
         };
-        self.reload.set_icon_name(icon);
-        self.reload.set_action_name(Some(action));
-        self.reload.set_tooltip_text(Some(tooltip));
+        let switch = format!("Open with {}", tab.engine().other().title());
+        for (name, button) in &self.buttons {
+            match *name {
+                "reload" => {
+                    button.set_icon_name(icon);
+                    button.set_action_name(Some(action));
+                    button.set_tooltip_text(Some(tooltip));
+                }
+                "switch-engine" => button.set_tooltip_text(Some(&switch)),
+                _ => {}
+            }
+        }
+        self.menu.set_switch_label(&switch);
 
         let zoom = tab.zoom();
-        self.zoom_button.set_label(&format!("{:.0}%", zoom * 100.0));
+        let percent = format!("{:.0}%", zoom * 100.0);
+        self.zoom_button.set_label(&percent);
+        self.menu.zoom.set_label(&percent);
         self.zoom_button
             .set_visible((zoom - self.config.zoom).abs() > 0.001);
 

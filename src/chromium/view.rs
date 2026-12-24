@@ -463,7 +463,7 @@ impl View {
     pub fn toggle_devtools(&self) {
         toasts::say(
             Some(&self.widget()),
-            "Chromium's developer tools can't be shown here; the `switch-engine` action opens the page in WebKit, which has them",
+            "Chromium's developer tools can't be shown here; open the page with WebKit, from the menu or with `switch-engine`, to use its inspector",
         );
     }
 

@@ -74,7 +74,8 @@ line to forget one; `drm-switch #false` turns this off). Sites that turn
 WebKit away before they ask for DRM, like Netflix, can't be noticed: list them
 in `sites`. Tabs whose page the other engine shows have a mark next to the
 page's icon. `switch-engine` (Ctrl+Shift+E) opens the current page with the
-other engine, and keeps the tab in it until it is switched back.
+other engine, and keeps the tab in it until it is switched back; the menu
+has it as Open with Chromium, or WebKit.
 
 A tab switches engines as it goes from one site to another, and Back and
 Forward cross over. Cookies are copied between the engines both ways, so
@@ -89,6 +90,10 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
 
 ## Browsing
 
+- The menu at the right of the header bar has zoom, New Window, Open Address,
+  Find in Page, Print, switching engines, Bitwarden and the Web Inspector,
+  with their keys. The `buttons` block sets which actions have a button in
+  the header bar itself.
 - Cookies, site storage and the cache persist (unless `ephemeral #true`);
   third-party cookies are blocked by default.
 - Ads and trackers are blocked with uBlock Origin's default filter lists and
@@ -114,8 +119,9 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
   several logins for a site, a list asks which; with none, a searchable list
   of every login does, with a switch to add the site to the picked entry's
   website addresses in Bitwarden (`add-site` sets whether it starts on).
-  The vault syncs when unlocked, with `bitwarden-sync` (Ctrl+Shift+Y, or the
-  header bar button), and every `sync-minutes` if set. A login is offered on its URIs' hosts and their
+  Both are in the menu too, and `fill-login` has a header bar button.
+  The vault syncs when unlocked, with `bitwarden-sync` (Ctrl+Shift+Y, or
+  Sync Bitwarden in the menu), and every `sync-minutes` if set. A login is offered on its URIs' hosts and their
   subdomains, with the same scheme; only the top frame is filled. While the
   vault is unlocked, a toast tells when a page's login form, or 2FA code
   field, can be filled (`hint #false` turns this off).

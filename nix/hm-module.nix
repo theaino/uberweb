@@ -74,6 +74,19 @@ let
     ++ opt s.downloads (v: node "downloads" { args = [ v ]; })
     ++ (
       let
+        e = s.engine;
+        children =
+          opt e.default (v: node "default" { args = [ v ]; })
+          ++ opt e.drm-switch (v: node "drm-switch" { args = [ v ]; })
+          ++ opt e.sites (
+            v: node "sites" { children = lib.mapAttrsToList (host: engine: node (str host) { args = [ engine ]; }) v; }
+          )
+          ++ opt e.widevine (v: node "widevine" { args = [ v ]; });
+      in
+      lib.optional (children != [ ]) (node "engine" { inherit children; })
+    )
+    ++ (
+      let
         a = s.adblock;
         children =
           opt a.enabled (v: node "enabled" { args = [ v ]; })
@@ -129,7 +142,7 @@ let
 in
 {
   options.programs.uberweb = {
-    enable = lib.mkEnableOption "uberweb, a minimal WebKitGTK browser";
+    enable = lib.mkEnableOption "uberweb, a minimal web browser";
 
     package = mkOption {
       type = types.package;
@@ -166,6 +179,27 @@ in
         "never"
       ]) "Which cookies sites may set.";
       downloads = nullOr types.str "Folder downloads are saved to: an absolute path, or one starting with `~/`.";
+      engine =
+        let
+          engineType = types.enum [
+            "webkit"
+            "chromium"
+          ];
+        in
+        {
+          default = nullOr engineType "The engine for sites nothing else picks one for.";
+          drm-switch = nullOr types.bool ''
+            Whether a WebKit tab switches to Chromium when its page goes to play
+            DRM video, and the site is remembered for Chromium.
+          '';
+          sites = nullOr (types.attrsOf engineType) ''
+            Sites, subdomains included, that always open with an engine, like
+            `{ "netflix.com" = "chromium"; }`. The longest match wins.
+          '';
+          widevine = nullOr (types.either types.str types.path) ''
+            The Widevine CDM folder, in Chrome's layout. The package has its own.
+          '';
+        };
       adblock = {
         enabled = nullOr types.bool "Whether to block ads and trackers.";
         lists = nullOr (types.listOf (types.either types.str types.path)) ''

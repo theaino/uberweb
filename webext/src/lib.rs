@@ -11,9 +11,13 @@
 //!   procedural ones (`:has-text(...)`), actions (`:remove()`, `:style(...)`)
 //!   and ones for `example.*` sites.
 //!
-//! uberweb passes the paths of the engine and the resources, and the hosts to
-//! leave alone, as initialization data, and asks for a reload when they
-//! change.
+//! - Pages get stand-ins for Encrypted Media Extensions, which WebKitGTK is
+//!   built without, that tell uberweb when the page goes to play DRM video,
+//!   so it shows the page with Chromium.
+//!
+//! uberweb passes the paths of the engine and the resources, the hosts to
+//! leave alone, and whether to block and to watch for DRM, as
+//! initialization data, and asks for a reload when the engine changes.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -22,7 +26,7 @@ use adblock::Engine;
 use adblock::request::Request;
 use adblock::resources::Resource;
 use webkit_web_process_extension6::{self as wk, glib, glib::prelude::*, javascriptcore as jsc};
-use wk::glib::translate::FromGlibPtrNone;
+use wk::glib::translate::{FromGlibPtrFull, FromGlibPtrNone, IntoGlib, ToGlibPtr};
 
 /// Runs procedural filters and hides elements; see the file.
 const COSMETIC_JS: &str = include_str!("cosmetic.js");
@@ -30,22 +34,35 @@ const COSMETIC_JS: &str = include_str!("cosmetic.js");
 const WORLD: &str = "uberweb-adblock";
 /// Sent by uberweb when the engine or resources changed.
 const RELOAD_MESSAGE: &str = "adblock-reload";
+/// Stands in for Encrypted Media Extensions; see the file.
+const DRM_JS: &str = include_str!("drm.js");
+/// Sent to uberweb when a page wants to play DRM video.
+const DRM_MESSAGE: &str = "drm";
 
 struct State {
     engine_path: PathBuf,
     resources_path: PathBuf,
     /// Hosts whose pages, and their subdomains' pages, are left alone.
     allow: Vec<String>,
-    /// `None` until uberweb has built one.
+    /// `None` until uberweb has built one, or when blocking is off.
     engine: Option<Engine>,
+    /// Whether to block at all.
+    block: bool,
+    /// Whether pages get the DRM stand-ins.
+    drm: bool,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// To find a page by its id when its stand-ins report DRM.
+    static EXTENSION: RefCell<Option<wk::WebProcessExtension>> = const { RefCell::new(None) };
 }
 
 impl State {
     fn load(&mut self) {
+        if !self.block {
+            return;
+        }
         self.engine = match load_engine(&self.engine_path, &self.resources_path) {
             Ok(engine) => Some(engine),
             Err(e) => {
@@ -101,8 +118,8 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
 ) {
     let extension = unsafe { wk::WebProcessExtension::from_glib_none(extension) };
     let user_data = unsafe { glib::Variant::from_glib_none(user_data) };
-    let Some((engine_path, resources_path, allow)) =
-        user_data.get::<(String, String, Vec<String>)>()
+    let Some((engine_path, resources_path, allow, block, drm)) =
+        user_data.get::<(String, String, Vec<String>, bool, bool)>()
     else {
         eprintln!("uberweb-webext: unexpected initialization data {user_data}");
         return;
@@ -112,9 +129,12 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
         resources_path: resources_path.into(),
         allow,
         engine: None,
+        block,
+        drm,
     };
     state.load();
     STATE.with(|s| s.replace(Some(state)));
+    EXTENSION.with(|e| e.replace(Some(extension.clone())));
 
     extension.connect_user_message_received(|_, message| {
         if message.name().as_deref() == Some(RELOAD_MESSAGE) {
@@ -223,6 +243,11 @@ fn inject(
     page: &wk::WebPage,
     frame: &wk::Frame,
 ) {
+    if state.drm
+        && let Some(context) = frame.js_context_for_script_world(world)
+    {
+        drm_stand_ins(&context, page.id());
+    }
     let Some(engine) = &state.engine else { return };
     let Some(url) = frame.uri().filter(|u| u.starts_with("http")) else {
         return;
@@ -264,6 +289,53 @@ fn inject(
     }
 }
 
+/// Gives the frame of `context`, in page `page`, the DRM stand-ins, with a
+/// native function to report with: passed to them, never put where the
+/// page's scripts could call it.
+fn drm_stand_ins(context: &jsc::Context, page: u64) {
+    unsafe extern "C" fn report(page: glib::ffi::gpointer) {
+        let page = page as u64;
+        let page = EXTENSION.with(|e| e.borrow().as_ref().and_then(|e| e.page(page)));
+        if let Some(page) = page {
+            page.send_message_to_view(
+                &wk::UserMessage::new(DRM_MESSAGE, None),
+                None::<&wk::gio::Cancellable>,
+                |_| {},
+            );
+        }
+    }
+    let Some(install) = context.evaluate(DRM_JS).filter(|v| v.is_function()) else {
+        if let Some(exception) = context.exception() {
+            eprintln!("uberweb-webext: {}", exception.to_str());
+            context.clear_exception();
+        }
+        return;
+    };
+    // SAFETY: `report` takes the user data alone, as a callback without
+    // parameters does, and the page id it is given needs no freeing.
+    let report = unsafe {
+        let callback: unsafe extern "C" fn(glib::ffi::gpointer) = report;
+        jsc::Value::from_glib_full(jsc::ffi::jsc_value_new_functionv(
+            context.to_glib_none().0,
+            std::ptr::null(),
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(glib::ffi::gpointer),
+                unsafe extern "C" fn(),
+            >(callback)),
+            page as glib::ffi::gpointer,
+            None,
+            glib::Type::UNIT.into_glib(),
+            0,
+            std::ptr::null_mut(),
+        ))
+    };
+    let _ = install.function_callv(&[report]);
+    if let Some(exception) = context.exception() {
+        eprintln!("uberweb-webext: {}", exception.to_str());
+        context.clear_exception();
+    }
+}
+
 fn evaluate(context: &jsc::Context, script: &str) {
     context.evaluate(script);
     if let Some(exception) = context.exception() {
@@ -283,6 +355,8 @@ mod tests {
             resources_path: PathBuf::new(),
             allow: vec!["good.test".to_owned()],
             engine: None,
+            block: true,
+            drm: false,
         };
         assert!(state.allows("https://good.test/page"));
         assert!(state.allows("https://www.good.test:8080/"));

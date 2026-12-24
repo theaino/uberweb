@@ -13,7 +13,25 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              # Widevine, which Chromium tabs play DRM video with, isn't free.
+              config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "widevine-cdm";
+            }
+          )
+        );
+
+      # What the Chromium engine is built with and finds at runtime: CEF, and
+      # the Widevine CDM in Chrome's layout.
+      chromiumEnv = pkgs: {
+        CEF_PATH = "${pkgs.callPackage ./nix/cef.nix { }}";
+        UBERWEB_WIDEVINE = "${pkgs.widevine-cdm}/share/google/chrome/WidevineCdm";
+      };
 
       buildInputsFor =
         pkgs: with pkgs; [
@@ -44,8 +62,19 @@
             pkg-config
             wrapGAppsHook4
             copyDesktopItems
+            # CEF's C++ wrapper library, built by the cef crate.
+            cmake
+            ninja
           ];
-          buildInputs = buildInputsFor pkgs;
+          # cmake and ninja are only for the cef crate, not the package itself.
+          dontUseCmakeConfigure = true;
+          dontUseNinjaBuild = true;
+          dontUseNinjaInstall = true;
+          dontUseNinjaCheck = true;
+          # aws-lc: the cef crate's CEF downloader, unused with CEF_PATH set,
+          # still builds rustls, which nixpkgs builds against the system's.
+          buildInputs = buildInputsFor pkgs ++ [ pkgs.aws-lc ];
+          env = chromiumEnv pkgs;
           # Named after the application id, so desktops match windows to it.
           desktopItems = [
             (pkgs.makeDesktopItem {
@@ -70,9 +99,15 @@
           # The web process extension, where uberweb looks for it: in
           # lib/uberweb beside bin, apart from other libraries, as WebKit
           # loads every library in that folder.
+          #
+          # The cef crate copies CEF's libraries and chrome-sandbox next to
+          # the build, so the install has them too: uberweb uses CEF's own,
+          # in its store path, instead.
           postInstall = ''
             mkdir -p $out/lib/uberweb
             mv $out/lib/libuberweb_webext.so $out/lib/uberweb/
+            rm $out/lib/libcef.so $out/lib/libvk_swiftshader.so $out/lib/libvulkan.so.1
+            rm $out/bin/chrome-sandbox
           '';
           meta = {
             description = "A minimal web browser configured by one KDL file";
@@ -92,8 +127,13 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [ pkg-config ];
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            cmake
+            ninja
+          ];
           buildInputs = buildInputsFor pkgs;
+          inherit (chromiumEnv pkgs) CEF_PATH UBERWEB_WIDEVINE;
           packages = with pkgs; [
             cargo
             rustc

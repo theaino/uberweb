@@ -1,21 +1,20 @@
 //! The browser windows: each has a header bar with navigation controls and
-//! the tabs, one WebKit view per tab, an address entry that pops up over the
-//! page when needed, and a find bar.
-//! They share one network session, history and Bitwarden vault.
+//! the tabs, an address entry that pops up over the page when needed, and a
+//! find bar. Each tab shows its page with WebKit or Chromium; see
+//! [`crate::tab`]. They share the engines' sessions, history and the
+//! Bitwarden vault.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use webkit6::{
-    LoadEvent, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
-    ResponsePolicyDecision, gdk, gio, glib, gtk, prelude::*,
-};
+use webkit6::{gdk, gio, glib, gtk, prelude::*};
 
 use crate::bitwarden::{Fill, Vault};
 use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
-use crate::{adblock, address, web};
+use crate::tab::{Context, Event, Tab};
+use crate::{address, web};
 
 /// What a window action does when triggered.
 type Activate = fn(&Rc<Browser>);
@@ -28,24 +27,18 @@ const ZOOM_LEVELS: &[f64] = &[
     0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.2, 1.33, 1.5, 1.7, 2.0, 2.4, 3.0, 4.0, 5.0,
 ];
 
-/// Find in page. Run in its own script world, so pages can't interfere.
+/// Find in page. Run apart from the page's scripts where the engine can.
 const FIND_JS: &str = include_str!("find.js");
-const FIND_WORLD: &str = "uberweb";
 /// find.js stops counting matches here (its `MAX`).
 const FIND_MAX: u32 = 1000;
 
-/// What all windows share: cookies and site data, history, the ad
-/// blocking rules and the Bitwarden vault, which stays unlocked across
-/// windows.
+/// What all windows share: the engines, with cookies and site data and
+/// the ad blocking rules, history, and the Bitwarden vault, which stays
+/// unlocked across windows.
 pub struct Shared {
     config: Rc<Config>,
-    session: webkit6::NetworkSession,
-    settings: webkit6::Settings,
-    /// Holds the find highlight colors and the ad blocking rules.
-    content: webkit6::UserContentManager,
+    ctx: Rc<Context>,
     history: Rc<RefCell<History>>,
-    /// Answers to permission requests that the config doesn't answer.
-    answers: Rc<web::Answers>,
     vault: Rc<Vault>,
     /// The open windows.
     windows: RefCell<Vec<Weak<Browser>>>,
@@ -96,38 +89,18 @@ impl DraggedTab {
 impl Shared {
     /// Sets up what windows share. Before the first window is opened.
     pub fn new(config: Rc<Config>) -> Rc<Self> {
-        let session = web::session(&config);
-        web::handle_downloads(&session, config.downloads.clone());
+        let answers = Rc::new(web::Answers::open(
+            (!config.ephemeral).then(|| config::data_dir().join("permissions.tsv")),
+        ));
+        let ctx = Context::new(config.clone(), answers);
         let history = Rc::new(RefCell::new(History::open(
             (!config.ephemeral).then(|| config::data_dir().join("history.tsv")),
             config.history_limit,
         )));
 
-        let content = webkit6::UserContentManager::new();
-        content.add_style_sheet(&webkit6::UserStyleSheet::new(
-            &find_css(&config.find),
-            webkit6::UserContentInjectedFrames::AllFrames,
-            // At user level WebKit ignores the text `color` of highlights.
-            webkit6::UserStyleLevel::Author,
-            &[],
-            &[],
-        ));
-        // WebKit drops a script world that nothing refers to, and find.js
-        // keeps its state in its world between calls. A script for the
-        // world keeps it alive.
-        content.add_script(&webkit6::UserScript::for_world(
-            "",
-            webkit6::UserContentInjectedFrames::TopFrame,
-            webkit6::UserScriptInjectionTime::End,
-            FIND_WORLD,
-            &[],
-            &[],
-        ));
-        adblock::attach(&config.adblock, &content);
-
         if let Some(display) = gdk::Display::default() {
             let css = gtk::CssProvider::new();
-            css.load_from_data(
+            css.load_from_string(
                 // A compact header bar, holding the tab bar.
                 "headerbar { min-height: 0; }
                  headerbar > windowhandle > box { padding: 3px 4px; }
@@ -169,13 +142,8 @@ impl Shared {
 
         Rc::new(Self {
             vault: Vault::new(&config),
-            session,
-            settings: web::settings(),
-            content,
+            ctx,
             history,
-            answers: Rc::new(web::Answers::open(
-                (!config.ephemeral).then(|| config::data_dir().join("permissions.tsv")),
-            )),
             windows: RefCell::default(),
             dragged_tab: RefCell::default(),
             config,
@@ -244,9 +212,6 @@ impl Shared {
 struct Browser {
     shared: Rc<Shared>,
     config: Rc<Config>,
-    session: webkit6::NetworkSession,
-    settings: webkit6::Settings,
-    content: webkit6::UserContentManager,
     window: adw::ApplicationWindow,
     vault: Rc<Vault>,
     toolbar: adw::ToolbarView,
@@ -259,9 +224,9 @@ struct Browser {
     find_bar: gtk::SearchBar,
     find_entry: gtk::SearchEntry,
     find_status: gtk::Label,
-    /// The view the find bar is searching, so its highlights can be cleared
+    /// The tab the find bar is searching, so its highlights can be cleared
     /// after switching tabs.
-    find_view: RefCell<Option<webkit6::WebView>>,
+    find_tab: RefCell<Option<Rc<Tab>>>,
     /// Counts find requests, so late results of old ones are ignored.
     find_generation: Cell<u64>,
     /// Holds the address entry over the page; shown only while it is used.
@@ -422,9 +387,6 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         }),
         shared: shared.clone(),
         config: config.clone(),
-        session: shared.session.clone(),
-        settings: shared.settings.clone(),
-        content: shared.content.clone(),
         window: window.clone(),
         vault: shared.vault.clone(),
         toolbar,
@@ -436,7 +398,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         find_bar: find_bar.clone(),
         find_entry: find_entry.clone(),
         find_status,
-        find_view: RefCell::default(),
+        find_tab: RefCell::default(),
         find_generation: Cell::default(),
         address_popup,
         zoom_button,
@@ -489,9 +451,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
                 return glib::Propagation::Proceed;
             }
             browser.hide_address();
-            browser.with_view(|v| {
-                v.grab_focus();
-            });
+            browser.focus_page();
             glib::Propagation::Stop
         }
     });
@@ -529,17 +489,24 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
             // again once selected.
             if browser.address_popup.is_visible() {
                 browser.hide_address();
-                browser.with_view(|v| {
-                    v.grab_focus();
-                });
+                browser.focus_page();
             }
         }
     });
     // The audio indicator of a tab mutes and unmutes it.
     tabs.connect_indicator_activated(|_, page| {
-        if let Ok(view) = page.child().downcast::<webkit6::WebView>() {
-            view.set_is_muted(!view.is_muted());
+        if let Some(tab) = Tab::of(&page.child()) {
+            tab.set_muted(!tab.is_muted());
         }
+    });
+    // A closing tab lets go of its views; moving to another window isn't
+    // closing.
+    tabs.connect_close_page(|tabs, page| {
+        if let Some(tab) = Tab::of(&page.child()) {
+            tab.close();
+        }
+        tabs.close_page_finish(page, true);
+        glib::Propagation::Stop
     });
     tabs.connect_n_pages_notify({
         let browser = browser.clone();
@@ -572,9 +539,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         move |bar| {
             if !bar.is_search_mode() {
                 browser.stop_finding();
-                browser.with_view(|v| {
-                    v.grab_focus();
-                });
+                browser.focus_page();
             }
         }
     });
@@ -609,14 +574,17 @@ impl Browser {
     /// Opens `uris` in new tabs at the end, and selects the first.
     fn open_uris(self: &Rc<Self>, uris: &[String]) {
         for (i, uri) in uris.iter().enumerate() {
-            let view = self.new_view();
-            self.add_view(&view, None, i == 0);
-            view.load_uri(&address::resolve(
-                uri,
-                &self.config.search,
-                &self.config.http_hosts,
-            ));
+            let uri = address::resolve(uri, &self.config.search, &self.config.http_hosts);
+            self.open_tab(&uri, None, i == 0);
         }
+    }
+
+    /// Opens `uri` in a new tab, with its engine: after `parent`'s tab, or
+    /// else at the end.
+    fn open_tab(self: &Rc<Self>, uri: &str, parent: Option<&adw::TabPage>, select: bool) {
+        let tab = Tab::new(&self.shared.ctx, self.shared.ctx.engine_for(uri));
+        self.add_tab(&tab, parent, select);
+        tab.load(uri);
     }
 
     /// Lets tabs be dragged to other windows, or out of theirs into a new
@@ -976,17 +944,13 @@ impl Browser {
                     open(&app, &b.shared, std::slice::from_ref(&b.config.homepage));
                 }
             }),
-            ("reload", |b| b.with_view(|v| v.reload())),
-            ("hard-reload", |b| b.with_view(|v| v.reload_bypass_cache())),
-            ("stop", |b| b.with_view(|v| v.stop_loading())),
+            ("reload", |b| b.with_tab(|t| t.reload())),
+            ("hard-reload", |b| b.with_tab(|t| t.hard_reload())),
+            ("stop", |b| b.with_tab(|t| t.stop())),
+            ("switch-engine", |b| b.with_tab(|t| t.switch_engine())),
             ("new-tab", |b| {
-                let view = b.new_view();
-                b.add_view(&view, None, true);
-                view.load_uri(&address::resolve(
-                    &b.config.homepage,
-                    &b.config.search,
-                    &b.config.http_hosts,
-                ));
+                let uri = address::resolve(&b.config.homepage, &b.config.search, &b.config.http_hosts);
+                b.open_tab(&uri, None, true);
                 b.open_address();
             }),
             ("close-tab", |b| {
@@ -1016,11 +980,7 @@ impl Browser {
                     b.tabs.reorder_forward(&page);
                 }
             }),
-            ("print", |b| {
-                b.with_view(|v| {
-                    webkit6::PrintOperation::new(v).run_dialog(Some(&b.window));
-                })
-            }),
+            ("print", |b| b.with_tab(|t| t.print(b.window.upcast_ref()))),
             ("find", |b| {
                 b.find_bar.set_search_mode(true);
                 b.find_entry.grab_focus();
@@ -1034,30 +994,18 @@ impl Browser {
             ("zoom-out", |b| {
                 b.zoom(|z| ZOOM_LEVELS.iter().copied().rev().find(|l| *l < z - 0.01))
             }),
-            ("mute", |b| b.with_view(|v| v.set_is_muted(!v.is_muted()))),
+            ("mute", |b| b.with_tab(|t| t.set_muted(!t.is_muted()))),
             ("zoom-reset", |b| {
                 let zoom = b.config.zoom;
                 b.zoom(|_| Some(zoom))
             }),
             ("fill-login", |b| b.fill(Fill::Login)),
             ("fill-totp", |b| b.fill(Fill::Totp)),
-            ("bitwarden-sync", |b| match b.current_view() {
-                Some(view) => b.vault.sync(&view),
+            ("bitwarden-sync", |b| match b.current_tab() {
+                Some(tab) => b.vault.sync(&tab.widget()),
                 None => b.vault.sync(&b.window),
             }),
-            ("devtools", |b| {
-                b.with_view(|v| {
-                    let Some(inspector) = v.inspector() else {
-                        return;
-                    };
-                    // The inspector has its own web view only while it is open.
-                    if inspector.web_view().is_some() {
-                        inspector.close();
-                    } else {
-                        inspector.show();
-                    }
-                })
-            }),
+            ("devtools", |b| b.with_tab(|t| t.toggle_devtools())),
         ];
         for &(name, activate) in custom {
             let action = gio::SimpleAction::new(name, None);
@@ -1072,10 +1020,10 @@ impl Browser {
 
         let browser = self.clone();
         self.back
-            .connect_activate(move |_, _| browser.with_view(|v| v.go_back()));
+            .connect_activate(move |_, _| browser.with_tab(|t| t.go_back()));
         let browser = self.clone();
         self.forward
-            .connect_activate(move |_, _| browser.with_view(|v| v.go_forward()));
+            .connect_activate(move |_, _| browser.with_tab(|t| t.go_forward()));
         self.window.add_action(&self.back);
         self.window.add_action(&self.forward);
 
@@ -1128,182 +1076,51 @@ impl Browser {
 
     /// Fills the current page from Bitwarden.
     fn fill(&self, what: Fill) {
-        self.with_view(|view| self.vault.fill(view, what));
+        if let Some(tab) = self.current_tab() {
+            self.vault.fill(&tab, what);
+        }
     }
 
     /// Loads `input`, resolved like typed text, in the current tab.
     fn load(&self, input: &str) {
-        self.with_view(|view| {
-            view.load_uri(&address::resolve(
+        self.with_tab(|tab| {
+            tab.load(&address::resolve(
                 input,
                 &self.config.search,
                 &self.config.http_hosts,
             ));
-            view.grab_focus();
         });
+        self.focus_page();
     }
 
-    fn new_view(&self) -> webkit6::WebView {
-        webkit6::WebView::builder()
-            .network_session(&self.session)
-            .settings(&self.settings)
-            .user_content_manager(&self.content)
-            .zoom_level(self.config.zoom)
-            .build()
-    }
-
-    /// Puts `view` in a new tab, after `parent`'s tab or else at the end,
+    /// Puts `tab` in a new tab, after `parent`'s tab or else at the end,
     /// and keeps the tab and the header bar in step with it.
-    fn add_view(
-        self: &Rc<Self>,
-        view: &webkit6::WebView,
-        parent: Option<&adw::TabPage>,
-        select: bool,
-    ) {
+    fn add_tab(self: &Rc<Self>, tab: &Rc<Tab>, parent: Option<&adw::TabPage>, select: bool) {
+        let widget = tab.widget();
         let page = match parent {
-            Some(parent) => self.tabs.add_page(view, Some(parent)),
-            None => self.tabs.append(view),
+            Some(parent) => self.tabs.add_page(&widget, Some(parent)),
+            None => self.tabs.append(&widget),
         };
         page.set_title("New Tab");
+        sync_page(&page, tab, self.config.engine.default);
         if select {
             self.tabs.set_selected_page(&page);
         }
 
-        // Handlers on the view refer to its page weakly: the page holds the
-        // view, and a cycle would keep a closed tab (and its audio) alive.
-        // The page stays the same as the tab moves between windows, but
-        // the window doesn't: they look it up with `browser_of`.
+        // The handler refers to its page weakly: the page holds the tab,
+        // and a cycle would keep a closed tab (and its audio) alive. The
+        // page stays the same as the tab moves between windows, but the
+        // window doesn't: it is looked up with `browser_of` each time.
         let weak_page = page.downgrade();
-        let shared = &self.shared;
-        view.connect_title_notify({
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            move |view| {
-                if let Some(page) = page.upgrade() {
-                    page.set_title(&tab_title(view));
-                }
-                if let (Some(uri), Some(title)) = (view.uri(), view.title()) {
-                    shared.history.borrow_mut().set_title(&uri, &title);
-                }
-                sync_if_current(&shared, view);
+        let shared = self.shared.clone();
+        tab.connect(move |tab, event| {
+            if let Some(page) = weak_page.upgrade() {
+                shared.tab_event(&page, tab, event);
             }
-        });
-        view.connect_is_loading_notify({
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            move |view| {
-                if let Some(page) = page.upgrade() {
-                    page.set_loading(view.is_loading());
-                }
-                sync_if_current(&shared, view);
-            }
-        });
-        for property in ["is-playing-audio", "is-muted"] {
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            view.connect_notify_local(Some(property), move |view, _| {
-                if let Some(page) = page.upgrade() {
-                    sync_audio(&page, view);
-                }
-                sync_if_current(&shared, view);
-            });
-        }
-        view.connect_zoom_level_notify({
-            let shared = shared.clone();
-            move |view| sync_if_current(&shared, view)
-        });
-        view.connect_uri_notify({
-            let shared = shared.clone();
-            move |view| sync_if_current(&shared, view)
-        });
-        view.connect_estimated_load_progress_notify({
-            let shared = shared.clone();
-            move |view| sync_if_current(&shared, view)
-        });
-        view.connect_load_changed({
-            let shared = shared.clone();
-            move |view, event| {
-                let current = shared
-                    .browser_of(view)
-                    .is_some_and(|b| b.current_view().as_ref() == Some(view));
-                if event == LoadEvent::Finished && current {
-                    shared.vault.hint(view);
-                }
-                let Some(uri) = view.uri().filter(|_| event == LoadEvent::Committed) else {
-                    return;
-                };
-                if ["http:", "https:", "file:"]
-                    .iter()
-                    .any(|s| uri.starts_with(s))
-                {
-                    let title = view.title().unwrap_or_default();
-                    shared.history.borrow_mut().visit(&uri, &title);
-                }
-            }
-        });
-        if let Some(history) = view.back_forward_list() {
-            let shared = shared.clone();
-            let view = view.downgrade();
-            // Not wrapped by webkit6, so connected by name.
-            history.connect_local("changed", false, move |_| {
-                if let Some(view) = view.upgrade() {
-                    sync_if_current(&shared, &view);
-                }
-                None
-            });
-        }
-
-        // Links with target="_blank" and window.open() open in a new tab.
-        view.connect_create({
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            move |view, _| {
-                let page = page.upgrade()?;
-                let browser = shared.browser_of(view)?;
-                let new_view = webkit6::WebView::builder()
-                    .related_view(view)
-                    .settings(&browser.settings)
-                    .user_content_manager(&browser.content)
-                    .build();
-                browser.add_view(&new_view, Some(&page), true);
-                Some(new_view.upcast())
-            }
-        });
-        // window.close() from the page closes its tab.
-        view.connect_close({
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            move |view| {
-                if let (Some(page), Some(browser)) = (page.upgrade(), shared.browser_of(view)) {
-                    browser.tabs.close_page(&page);
-                }
-            }
-        });
-        view.connect_decide_policy({
-            let shared = shared.clone();
-            let page = weak_page.clone();
-            let reloaded = Cell::new(false);
-            move |view, decision, kind| {
-                if kind == PolicyDecisionType::Response
-                    && retry_lost_response(view, decision, &reloaded)
-                {
-                    return true;
-                }
-                let Some(page) = page.upgrade() else {
-                    return false;
-                };
-                shared
-                    .browser_of(view)
-                    .is_some_and(|browser| browser.decide_policy(&page, decision, kind))
-            }
-        });
-        view.connect_permission_request({
-            let config = self.config.clone();
-            let answers = self.shared.answers.clone();
-            move |view, request| web::decide_permission(&config, &answers, view, request)
         });
 
-        // Scrolling with the `scroll-zoom` modifiers zooms. Capture phase, so the page doesn't scroll too.
+        // Scrolling with the `scroll-zoom` modifiers zooms. Capture phase,
+        // so the page doesn't scroll too.
         let scroll = gtk::EventControllerScroll::new(
             gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
         );
@@ -1320,87 +1137,24 @@ impl Browser {
                 } else {
                     "win.zoom-out"
                 };
-                // Reaches the actions of the window the view is in.
-                if let Some(view) = scroll.widget() {
-                    let _ = WidgetExt::activate_action(&view, action, None);
+                // Reaches the actions of the window the tab is in.
+                if let Some(widget) = scroll.widget() {
+                    let _ = WidgetExt::activate_action(&widget, action, None);
                 }
                 glib::Propagation::Stop
             }
         });
-        view.add_controller(scroll);
-
-        // Fullscreen video hides the bars and fills the screen.
-        view.connect_enter_fullscreen({
-            let shared = shared.clone();
-            move |view| {
-                if let Some(browser) = shared.browser_of(view) {
-                    browser.toolbar.set_reveal_top_bars(false);
-                    browser.toolbar.set_reveal_bottom_bars(false);
-                    browser.window.fullscreen();
-                }
-                false
-            }
-        });
-        view.connect_leave_fullscreen({
-            let shared = shared.clone();
-            move |view| {
-                if let Some(browser) = shared.browser_of(view) {
-                    browser.toolbar.set_reveal_top_bars(true);
-                    browser.toolbar.set_reveal_bottom_bars(true);
-                    browser.window.unfullscreen();
-                }
-                false
-            }
-        });
+        widget.add_controller(scroll);
     }
 
-    /// Opens Ctrl- and middle-clicked links in a background tab, and
-    /// downloads what can't be shown.
-    fn decide_policy(
-        self: &Rc<Self>,
-        page: &adw::TabPage,
-        decision: &webkit6::PolicyDecision,
-        kind: PolicyDecisionType,
-    ) -> bool {
-        match kind {
-            PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
-                let Some(action) = decision
-                    .downcast_ref::<NavigationPolicyDecision>()
-                    .and_then(|d| d.navigation_action())
-                else {
-                    return false;
-                };
-                let modifiers = gdk::ModifierType::from_bits_truncate(action.modifiers());
-                let new_tab = action.navigation_type() == NavigationType::LinkClicked
-                    && (action.mouse_button() == 2
-                        || modifiers.contains(gdk::ModifierType::CONTROL_MASK));
-                let Some(uri) = action.request().and_then(|r| r.uri()).filter(|_| new_tab) else {
-                    return false;
-                };
-                decision.ignore();
-                let view = self.new_view();
-                self.add_view(&view, Some(page), false);
-                view.load_uri(&uri);
-                true
-            }
-            PolicyDecisionType::Response => {
-                let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
-                    return false;
-                };
-                let attachment = response
-                    .response()
-                    .and_then(|r| r.http_headers())
-                    .and_then(|h| h.content_disposition())
-                    .is_some_and(|(disposition, _)| disposition == "attachment");
-                if response.is_main_frame_main_resource()
-                    && (attachment || !response.is_mime_type_supported())
-                {
-                    decision.download();
-                    return true;
-                }
-                false
-            }
-            _ => false,
+    /// Shows or leaves fullscreen, for a page's video.
+    fn fullscreen(&self, on: bool) {
+        self.toolbar.set_reveal_top_bars(!on);
+        self.toolbar.set_reveal_bottom_bars(!on);
+        if on {
+            self.window.fullscreen();
+        } else {
+            self.window.unfullscreen();
         }
     }
 
@@ -1423,71 +1177,60 @@ impl Browser {
     /// Runs `op` of find.js for the find bar's text in the current tab and
     /// shows the result.
     fn run_find(self: &Rc<Self>, op: &str) {
-        let Some(view) = self.current_view() else {
+        let Some(tab) = self.current_tab() else {
             return;
         };
         let text = self.find_entry.text();
-        if text.is_empty() || self.find_view.borrow().as_ref() != Some(&view) {
+        let same = self
+            .find_tab
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| Rc::ptr_eq(t, &tab));
+        if text.is_empty() || !same {
             self.stop_finding();
         }
         if text.is_empty() {
             return;
         }
-        self.find_view.replace(Some(view.clone()));
+        self.find_tab.replace(Some(tab.clone()));
 
         // Results of superseded searches are dropped.
         let generation = self.find_generation.get() + 1;
         self.find_generation.set(generation);
-        let args = glib::VariantDict::new(None);
-        args.insert("op", op);
-        args.insert("query", text.as_str());
+        let script = tab.call(FIND_JS, &[("op", op), ("query", text.as_str())]);
         let browser = self.clone();
-        view.call_async_javascript_function(
-            FIND_JS,
-            Some(&args.end()),
-            Some(FIND_WORLD),
-            None,
-            None::<&gio::Cancellable>,
-            move |result| {
-                if browser.find_generation.get() != generation {
-                    return;
-                }
-                let status = result.map(|value| value.to_str().to_string());
-                let counts = status.as_deref().ok().and_then(|s| {
-                    let (current, count) = s.split_once(' ')?;
-                    Some((current.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
-                });
-                let label = match counts {
-                    Some((_, 0)) => "No matches".to_owned(),
-                    Some((current, count)) if count >= FIND_MAX => format!("{current}/{count}+"),
-                    Some((current, count)) => format!("{current}/{count}"),
-                    None => "Can't search".to_owned(),
-                };
-                browser.find_status.set_label(&label);
-                if matches!(counts, Some((_, n)) if n > 0) {
-                    browser.find_entry.remove_css_class("error");
-                } else {
-                    browser.find_entry.add_css_class("error");
-                }
-            },
-        );
+        glib::spawn_future_local(async move {
+            let status = script.await;
+            if browser.find_generation.get() != generation {
+                return;
+            }
+            let counts = status.as_deref().ok().and_then(|s| {
+                let (current, count) = s.split_once(' ')?;
+                Some((current.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
+            });
+            let label = match counts {
+                Some((_, 0)) => "No matches".to_owned(),
+                Some((current, count)) if count >= FIND_MAX => format!("{current}/{count}+"),
+                Some((current, count)) => format!("{current}/{count}"),
+                None => "Can't search".to_owned(),
+            };
+            browser.find_status.set_label(&label);
+            if matches!(counts, Some((_, n)) if n > 0) {
+                browser.find_entry.remove_css_class("error");
+            } else {
+                browser.find_entry.add_css_class("error");
+            }
+        });
     }
 
     /// Removes the highlights of the last search.
     fn stop_finding(&self) {
         self.find_generation.set(self.find_generation.get() + 1);
-        if let Some(view) = self.find_view.take() {
-            let args = glib::VariantDict::new(None);
-            args.insert("op", "clear");
-            args.insert("query", "");
-            view.call_async_javascript_function(
-                FIND_JS,
-                Some(&args.end()),
-                Some(FIND_WORLD),
-                None,
-                None::<&gio::Cancellable>,
-                |_| {},
-            );
+        if let Some(tab) = self.find_tab.take() {
+            let script = tab.call(FIND_JS, &[("op", "clear"), ("query", "")]);
+            glib::spawn_future_local(async move {
+                let _ = script.await;
+            });
         }
         self.find_status.set_label("");
         self.find_entry.remove_css_class("error");
@@ -1495,13 +1238,12 @@ impl Browser {
 
     /// Sets the current tab's zoom to `next(current)`, if that is `Some`.
     fn zoom(&self, next: impl FnOnce(f64) -> Option<f64>) {
-        let Some(view) = self.current_view() else {
+        let Some(tab) = self.current_tab() else {
             return;
         };
-        let Some(zoom) = next(view.zoom_level()) else {
-            return;
-        };
-        view.set_zoom_level(zoom);
+        if let Some(zoom) = next(tab.zoom()) {
+            tab.set_zoom(zoom);
+        }
     }
 
     /// Pops up the address entry, with the current page's address, and
@@ -1523,8 +1265,8 @@ impl Browser {
 
     /// Puts the current page's address in the address entry.
     fn show_address(&self) {
-        if let Some(view) = self.current_view() {
-            self.address.set_text(&view.uri().unwrap_or_default());
+        if let Some(tab) = self.current_tab() {
+            self.address.set_text(&tab.uri().unwrap_or_default());
         }
     }
 
@@ -1535,28 +1277,36 @@ impl Browser {
             .is_some_and(|w| w.is_ancestor(&self.address) || w == self.address)
     }
 
-    fn current_view(&self) -> Option<webkit6::WebView> {
-        self.tabs.selected_page()?.child().downcast().ok()
+    fn current_tab(&self) -> Option<Rc<Tab>> {
+        Tab::of(&self.tabs.selected_page()?.child())
     }
 
-    fn with_view(&self, f: impl FnOnce(&webkit6::WebView)) {
-        if let Some(view) = self.current_view() {
-            f(&view);
+    fn with_tab(&self, f: impl FnOnce(&Rc<Tab>)) {
+        if let Some(tab) = self.current_tab() {
+            f(&tab);
+        }
+    }
+
+    /// Gives the current page the keyboard focus.
+    fn focus_page(&self) {
+        if let Some(tab) = self.current_tab() {
+            tab.view_widget().grab_focus();
         }
     }
 
     /// Updates the window title, address entry and navigation buttons from
     /// the selected tab.
     fn sync(&self) {
-        let Some(view) = self.current_view() else {
+        let Some(tab) = self.current_tab() else {
             return;
         };
         self.window
-            .set_title(Some(&format!("{} — uberweb", tab_title(&view))));
-        self.back.set_enabled(view.can_go_back());
-        self.forward.set_enabled(view.can_go_forward());
+            .set_title(Some(&format!("{} — uberweb", tab_title(&tab))));
+        self.back.set_enabled(tab.can_go_back());
+        self.forward.set_enabled(tab.can_go_forward());
 
-        let (icon, action, tooltip) = if view.is_loading() {
+        let loading = tab.is_loading();
+        let (icon, action, tooltip) = if loading {
             ("process-stop-symbolic", "win.stop", "Stop")
         } else {
             ("view-refresh-symbolic", "win.reload", "Reload")
@@ -1565,7 +1315,7 @@ impl Browser {
         self.reload.set_action_name(Some(action));
         self.reload.set_tooltip_text(Some(tooltip));
 
-        let zoom = view.zoom_level();
+        let zoom = tab.zoom();
         self.zoom_button.set_label(&format!("{:.0}%", zoom * 100.0));
         self.zoom_button
             .set_visible((zoom - self.config.zoom).abs() > 0.001);
@@ -1574,9 +1324,9 @@ impl Browser {
         if !self.address_focused() {
             self.show_address();
         }
-        let progress = view.estimated_load_progress();
+        let progress = tab.progress();
         self.address
-            .set_progress_fraction(if view.is_loading() && progress < 1.0 {
+            .set_progress_fraction(if loading && progress < 1.0 {
                 progress
             } else {
                 0.0
@@ -1584,12 +1334,67 @@ impl Browser {
     }
 }
 
-/// Updates the header bar of `view`'s window if `view` is its current tab.
-fn sync_if_current(shared: &Shared, view: &webkit6::WebView) {
-    if let Some(browser) = shared.browser_of(view)
-        && browser.current_view().as_ref() == Some(view)
-    {
-        browser.sync();
+impl Shared {
+    /// Handles what a tab tells, `page` being its page.
+    fn tab_event(self: &Rc<Self>, page: &adw::TabPage, tab: &Rc<Tab>, event: Event) {
+        let browser = self.browser_of(&tab.widget());
+        let current = browser
+            .as_ref()
+            .and_then(|b| b.current_tab())
+            .is_some_and(|t| Rc::ptr_eq(&t, tab));
+        match event {
+            Event::Changed => sync_page(page, tab, self.config.engine.default),
+            Event::Title => {
+                if let (Some(uri), Some(title)) = (tab.uri(), tab.title()) {
+                    self.history.borrow_mut().set_title(&uri, &title);
+                }
+                return;
+            }
+            Event::Audio => sync_audio(page, tab),
+            Event::Committed(uri) => {
+                if ["http:", "https:", "file:"]
+                    .iter()
+                    .any(|s| uri.starts_with(s))
+                {
+                    let title = tab.title().unwrap_or_default();
+                    self.history.borrow_mut().visit(&uri, &title);
+                }
+                return;
+            }
+            Event::Finished => {
+                if current {
+                    self.vault.hint(tab);
+                }
+                return;
+            }
+            Event::Open(opened, select) => {
+                if let Some(browser) = &browser {
+                    browser.add_tab(&opened, Some(page), select);
+                }
+                return;
+            }
+            Event::OpenUri(uri, select) => {
+                if let Some(browser) = &browser {
+                    browser.open_tab(&uri, Some(page), select);
+                }
+                return;
+            }
+            Event::Close => {
+                if let Some(browser) = &browser {
+                    browser.tabs.close_page(page);
+                }
+                return;
+            }
+            Event::Fullscreen(on) => {
+                if let Some(browser) = &browser {
+                    browser.fullscreen(on);
+                }
+                return;
+            }
+        }
+        if current && let Some(browser) = browser {
+            browser.sync();
+        }
     }
 }
 
@@ -1743,17 +1548,6 @@ fn outside(bar: &adw::TabBar, (x, y): (f64, f64)) -> bool {
         || y > f64::from(bar.height()) + margin
 }
 
-/// The user style sheet that colors find matches.
-fn find_css(colors: &config::FindColors) -> String {
-    let rule = |name: &str, c: &config::Colors| {
-        format!(
-            "::highlight({name}) {{ background-color: {}; color: {}; }}\n",
-            c.background, c.text
-        )
-    };
-    rule("uberweb-match", &colors.matches) + &rule("uberweb-current", &colors.current)
-}
-
 /// Makes `field` select all its text when it gets focus (`select`), or
 /// never: GTK selects on keyboard focus but not on clicks.
 fn select_on_focus(field: &(impl IsA<gtk::Widget> + IsA<gtk::Editable>), select: bool) {
@@ -1780,10 +1574,10 @@ fn select_on_focus(field: &(impl IsA<gtk::Widget> + IsA<gtk::Editable>), select:
 
 /// Shows a speaker on tabs playing audio, and a crossed-out one on muted
 /// tabs, so they can be unmuted.
-fn sync_audio(page: &adw::TabPage, view: &webkit6::WebView) {
-    let (icon, tooltip) = if view.is_muted() {
+fn sync_audio(page: &adw::TabPage, tab: &Tab) {
+    let (icon, tooltip) = if tab.is_muted() {
         (Some("audio-volume-muted-symbolic"), "Unmute Tab")
-    } else if view.is_playing_audio() {
+    } else if tab.is_playing_audio() {
         (Some("audio-volume-high-symbolic"), "Mute Tab")
     } else {
         (None, "")
@@ -1793,54 +1587,32 @@ fn sync_audio(page: &adw::TabPage, view: &webkit6::WebView) {
     page.set_indicator_activatable(icon.is_some());
 }
 
-/// The page title, or its URI while it has none.
-fn tab_title(view: &webkit6::WebView) -> String {
-    view.title()
-        .filter(|t| !t.is_empty())
-        .or_else(|| view.uri())
-        .map_or_else(|| "New Tab".to_owned(), |t| t.to_string())
+/// Updates the tab of `tab`'s page: its title, whether it is loading, and
+/// the icon that marks a page shown by the engine that isn't the `default`.
+fn sync_page(page: &adw::TabPage, tab: &Tab, default: config::Engine) {
+    let title = tab_title(tab);
+    page.set_title(&title);
+    page.set_loading(tab.is_loading());
+    let engine = tab.engine();
+    if engine == default {
+        page.set_icon(None::<&gio::Icon>);
+        page.set_tooltip("");
+    } else {
+        page.set_icon(Some(&gio::ThemedIcon::new(ENGINE_ICON)));
+        page.set_tooltip(&format!(
+            "{}\n<small>Shown with {}</small>",
+            glib::markup_escape_text(&title),
+            engine.title()
+        ));
+    }
 }
 
-/// Reloads a tab once when WebKit loses the page's response, which it hands
-/// over empty: no status, URI or type. That happens on the first visit to a
-/// page that a service worker answers from its navigation preload (YouTube)
-/// and whose headers move it to a new web process: the response doesn't
-/// make the move. Ignored, the tab stays blank; downloaded, it saves an
-/// empty file. A reload starts in the new process and works. `reloaded`
-/// is the tab's own: it allows one reload until a page loads normally.
-fn retry_lost_response(
-    view: &webkit6::WebView,
-    decision: &webkit6::PolicyDecision,
-    reloaded: &Cell<bool>,
-) -> bool {
-    let Some(response) = decision
-        .downcast_ref::<ResponsePolicyDecision>()
-        .filter(|r| r.is_main_frame_main_resource())
-    else {
-        return false;
-    };
-    // Non-HTTP pages (file:) have no status either, but have a URI.
-    if response
-        .response()
-        .is_some_and(|r| r.status_code() != 0 || r.uri().is_some_and(|u| !u.is_empty()))
-    {
-        reloaded.set(false);
-        return false;
-    }
-    decision.ignore();
-    // Reloading a form's POST would send it again.
-    let get = response
-        .request()
-        .and_then(|r| r.http_method())
-        .is_none_or(|m| m.eq_ignore_ascii_case("GET"));
-    if get && !reloaded.replace(true) {
-        // After WebKit is done with this load, not inside its decision.
-        let view = view.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(view) = view.upgrade() {
-                view.reload();
-            }
-        });
-    }
-    true
+/// Marks tabs whose page the other engine shows.
+const ENGINE_ICON: &str = "web-browser-symbolic";
+
+/// The page title, or its URI while it has none.
+fn tab_title(tab: &Tab) -> String {
+    tab.title()
+        .or_else(|| tab.uri())
+        .unwrap_or_else(|| "New Tab".to_owned())
 }

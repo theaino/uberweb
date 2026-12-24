@@ -1,14 +1,18 @@
-//! uberweb: a minimal WebKitGTK browser driven by one declarative config.
+//! uberweb: a minimal browser, with WebKit and Chromium, driven by one
+//! declarative config.
 
 mod adblock;
 mod address;
 mod bitwarden;
 mod browser;
+mod chromium;
 mod completion;
 mod config;
 mod history;
+mod tab;
 mod toasts;
 mod web;
+mod webkit;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,11 @@ use browser::Shared;
 const USAGE: &str = "usage: uberweb [--config <path>] [<url>...]";
 
 fn main() -> glib::ExitCode {
+    // Chromium's page, GPU and other processes are this program too.
+    if let Some(code) = chromium::subprocess() {
+        return glib::ExitCode::from(code.clamp(0, 255) as u8);
+    }
+
     // Checked here too, so --help and usage errors are answered without
     // reaching a running uberweb.
     let config_given = match parse_args(std::env::args().skip(1)) {
@@ -45,6 +54,9 @@ fn main() -> glib::ExitCode {
     }
     if app.is_remote() && config_given {
         eprintln!("uberweb: already running, with the config it started with; --config is ignored");
+    }
+    if !app.is_remote() {
+        quit_on_signals();
     }
 
     // Set up by the first launch, from its config. Only the first launch
@@ -88,7 +100,44 @@ fn main() -> glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
 
-    app.run()
+    let code = app.run();
+    chromium::shutdown();
+    code
+}
+
+/// Quits on SIGTERM, SIGINT and SIGHUP as if the last window closed, so
+/// Chromium shuts down: its last cookies are copied to WebKit, and an
+/// ephemeral profile is removed.
+fn quit_on_signals() {
+    // In GLib itself; its binding is a crate of its own (glib-unix).
+    unsafe extern "C" {
+        fn g_unix_signal_add_full(
+            priority: std::ffi::c_int,
+            signum: std::ffi::c_int,
+            handler: glib::ffi::GSourceFunc,
+            user_data: glib::ffi::gpointer,
+            notify: glib::ffi::GDestroyNotify,
+        ) -> std::ffi::c_uint;
+    }
+    unsafe extern "C" fn quit(_: glib::ffi::gpointer) -> glib::ffi::gboolean {
+        if let Some(app) = gio::Application::default() {
+            app.quit();
+        }
+        glib::ffi::GTRUE
+    }
+    // The same numbers on every Linux.
+    for signal in [15, 2, 1] {
+        // SAFETY: GLib runs `quit` on the main loop, with no data to free.
+        unsafe {
+            g_unix_signal_add_full(
+                glib::ffi::G_PRIORITY_DEFAULT,
+                signal,
+                Some(quit),
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
 }
 
 /// `input` as an absolute path when it names a file in `dir`.

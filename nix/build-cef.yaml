@@ -1,0 +1,120 @@
+# Builds CEF with the H.264 and AAC codecs, which most DRM video needs, then
+# serves it to download, for the GitHub release that nix/cef.nix takes it from.
+#
+# TrueNAS (24.10 or newer): Apps > Discover Apps > (menu) > Install via YAML,
+# and paste this file. Elsewhere: docker compose -f build-cef.yaml up
+#
+# Set the folder under `volumes` first: about 200 GB free, on an SSD if
+# possible, in a dataset with the Generic preset (SMB ones ignore case, which
+# breaks the build). It needs an x86-64 CPU and takes hours. Stopped or failed,
+# it carries on when started again. The log ends with the hash for cef.nix.
+#
+# Only CEF's and Chromium's own scripts run: automate-git.py, with the options
+# that CEF documents for Linux x64, plus the two GN_DEFINES for the codecs:
+# https://chromiumembedded.github.io/cef/automated_build_setup
+services:
+  cef:
+    image: ubuntu:24.04
+    init: true
+    restart: "no"
+    shm_size: 2gb
+    # Leaves the machine usable: others get CPU time first.
+    cpu_shares: 128
+    ports:
+      - "8158:8158"
+    volumes:
+      - /mnt/tank/cef-build:/work # <- your folder
+    environment:
+      # As in nix/cef.nix: the version, its commit, CEF's branch, Chromium's version.
+      CEF_VERSION: 158.0.7+g8900448+chromium-158.0.8127.108
+      CEF_COMMIT: "8900448"
+      CEF_BRANCH: "8127"
+      CHROMIUM_VERSION: 158.0.8127.108
+      # Compilers at once. Empty: one per core, at most one per 2 GB of memory.
+      JOBS: ""
+      GN_DEFINES: >-
+        is_official_build=true use_sysroot=true symbol_level=0 is_cfi=false
+        proprietary_codecs=true ffmpeg_branding=Chrome
+      GN_OUT_CONFIGS: Release_GN_x64
+      CEF_ARCHIVE_FORMAT: tar.bz2
+      DEBIAN_FRONTEND: noninteractive
+      PYTHONUNBUFFERED: "1"
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        apt-get update -q
+        apt-get install -y -q ca-certificates curl file git lsb-release python3 sudo xz-utils bzip2
+        archive="cef_binary_$${CEF_VERSION}_linux64_minimal.tar.bz2"
+        mkdir -p /work/official/out
+        cd /work/official
+
+        if [[ ! -e out/done ]]; then
+          if [[ -z "$$JOBS" ]]; then
+            JOBS=$$(awk '/MemTotal/ { print int($$2 / 2097152) }' /proc/meminfo)
+            (( JOBS <= $$(nproc) )) || JOBS=$$(nproc)
+            (( JOBS >= 1 )) || JOBS=1
+          fi
+          # Read by siso, Chromium's build tool.
+          export SISO_LIMITS="local=$$JOBS"
+          echo "== $$JOBS compilers at once, $$(df -h --output=avail /work | tail -1) free"
+
+          # The folder may belong to another user than the container's root.
+          git config --global --add safe.directory '*'
+          curl -fsSL -o automate-git.py "https://raw.githubusercontent.com/chromiumembedded/cef/$$CEF_COMMIT/tools/automate/automate-git.py"
+          # It downloads only if there is no checkout yet. Here: until one is
+          # complete, so that an unfinished one carries on.
+          sed -i "s|not os.path.exists(chromium_src_dir):$$|not os.path.exists('/work/official/fetched'):|" automate-git.py
+          grep -q "not os.path.exists('/work/official/fetched')" automate-git.py
+          curl -fsSL -o install-build-deps.b64 "https://chromium.googlesource.com/chromium/src/+/refs/tags/$$CHROMIUM_VERSION/build/install-build-deps.py?format=TEXT"
+          base64 -d install-build-deps.b64 > install-build-deps.py
+
+          echo "== Build dependencies"
+          python3 install-build-deps.py --no-prompt --no-chromeos-fonts --no-arm --no-nacl
+
+          automate() {
+            python3 automate-git.py --download-dir=/work/official \
+              --branch="$$CEF_BRANCH" --checkout="$$CEF_COMMIT" \
+              --no-chromium-history --with-pgo-profiles --x64-build --no-debug-build "$$@"
+          }
+
+          if [[ ! -e fetched ]]; then
+            echo "== Download"
+            if [[ ! -e depot_tools ]]; then
+              git clone -q https://chromium.googlesource.com/chromium/tools/depot_tools.git
+            fi
+            # Installed on first use, by many downloads at once, which give up
+            # after waiting 30 seconds for each other: too short on slow disks.
+            PYTHONPATH=depot_tools python3 -c "import gsutil; gsutil.ensure_gsutil(gsutil.VERSION, gsutil.DEFAULT_BIN_DIR, False)"
+            for try in 1 2 3; do
+              if automate --no-build --no-distrib; then break; fi
+              if [[ $$try == 3 ]]; then exit 1; fi
+              echo "== Failed, trying again"
+              sleep 30
+            done
+            actual=$$(python3 chromium/src/cef/tools/cef_version.py current)
+            if [[ "$$actual" != "$$CEF_VERSION" ]]; then
+              echo "== This is CEF $$actual, not $$CEF_VERSION."
+              exit 1
+            fi
+            touch fetched
+          fi
+
+          echo "== Build"
+          automate --no-update --no-depot-tools-update --force-build --build-target=cefsimple \
+            --minimal-distrib-only --no-distrib-docs --no-distrib-symbols
+
+          # A decoder that only FFmpeg's "Chrome" branding has.
+          if [[ -z "$$(find chromium/src/out/Release_GN_x64/obj/third_party/ffmpeg -name '*h264dec.o')" ]]; then
+            echo "== WARNING: found no H.264 decoder, the codecs may be missing."
+          fi
+          cp "chromium/src/cef/binary_distrib/$$archive" out/
+          sha256sum "out/$$archive" > out/sha256
+          touch out/done
+        fi
+
+        cd out
+        echo "== DONE. Download the archive from http://<this machine's IP>:8158,"
+        echo "== attach it to a GitHub release cef-$${CEF_VERSION%%+*}, and in nix/cef.nix, set:"
+        echo "  hash = \"sha256:$$(cut -d' ' -f1 sha256)\"; # x86_64-linux"
+        exec python3 -m http.server 8158

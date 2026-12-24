@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-webkit6 = "0.6.1"
-# Only here to enable the `v4_10` feature: webkit6 0.6.1 needs it but doesn't
-# turn it on, and fails to compile without it.
-gtk4 = { version = "0.11", features = ["v4_10"] }
+# v2_42: for all of WebKit's cookies, which Chromium's are kept the same as.
+webkit6 = { version = "0.6.1", features = ["v2_42"] }
+# Only here to enable a GTK version feature: webkit6 0.6.1 needs `v4_10` but
+# doesn't turn it on, and fails to compile without it. `v4_14` is for its
+# print dialog, which prints Chromium's pages.
+gtk4 = { version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 kdl = "6"
 adblock = { version = "0.13.11", features = ["content-blocking", "css-validation", "resource-assembler"] }
@@ -17,6 +19,10 @@ flate2 = "1.1.11"
 regex = "1.13.2"
 base64 = "0.23.1"
 serde = { version = "1.0.230", features = ["derive"] }
+# Chromium, through the Chromium Embedded Framework: the second engine, for
+# sites WebKitGTK can't show, like those that need Widevine DRM. Pinned: the
+# CEF binaries in nix/cef.nix must be the same version.
+cef = { version = "=158.1.1", default-features = false }
 
 # webext is the WebKit web process extension: a library WebKit loads into
 # each page's process, where it blocks requests and runs scriptlets.

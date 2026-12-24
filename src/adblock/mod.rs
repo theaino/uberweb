@@ -48,13 +48,27 @@ const RULES_VERSION: u32 = 2;
 /// How often to check for lists that are due for an update, and for changed
 /// local lists.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// The web process extension's file name.
-const EXTENSION: &str = "libuberweb_webext.so";
 /// Tells the extension to reload the engine and resources.
 const RELOAD_MESSAGE: &str = "adblock-reload";
 /// Where uBO's latest release is announced, and its source downloaded.
 const UBO_RELEASE: &str = "https://api.github.com/repos/gorhill/uBlock/releases/latest";
 const UBO_SOURCE: &str = "https://codeload.github.com/gorhill/uBlock/tar.gz/refs/tags/";
+
+thread_local! {
+    /// Called when a new engine was saved.
+    static RELOADED: std::cell::RefCell<Vec<Box<dyn Fn()>>> = std::cell::RefCell::default();
+}
+
+/// Calls `f` whenever the rules change and a new engine was saved to
+/// [`engine_path`].
+pub fn connect_reload(f: impl Fn() + 'static) {
+    RELOADED.with_borrow_mut(|listeners| listeners.push(Box::new(f)));
+}
+
+/// Whether blocking is on, with lists to block from.
+pub fn enabled(settings: &Adblock) -> bool {
+    settings.enabled && !settings.lists.is_empty()
+}
 
 struct Blocker {
     settings: Adblock,
@@ -73,37 +87,17 @@ struct Blocker {
     reported: RefCell<Vec<String>>,
 }
 
-/// Blocks content in every page that uses `content`, as `settings` says.
-/// Must run before the first web view is made, as it sets up the web
-/// process extension. Problems with the lists are shown as toasts.
-pub fn attach(settings: &Adblock, content: &webkit6::UserContentManager) {
+/// Blocks content in every page that uses `content`, as `settings` says,
+/// with the web process `extension` if it was found. Problems with the
+/// lists are shown as toasts.
+pub fn attach(
+    settings: &Adblock,
+    content: &webkit6::UserContentManager,
+    extension: Option<webkit6::WebContext>,
+) {
     if !settings.enabled || settings.lists.is_empty() {
         return;
     }
-    let extension = extension_dir().and_then(|extension_dir| {
-        // Also starts WebKit, which must happen before the updates run
-        // uBO's scriptlets in a JavaScriptCore context of their own: started
-        // the other way round, WebKit aborts.
-        let context = webkit6::WebContext::default()?;
-        context.set_web_process_extensions_directory(&extension_dir.to_string_lossy());
-        // Page processes run in a sandbox that only sees what it is given.
-        std::fs::create_dir_all(dir()).ok()?;
-        context.add_path_to_sandbox(dir(), true);
-        let paths = (
-            engine_path().to_string_lossy().into_owned(),
-            resources_path().to_string_lossy().into_owned(),
-            settings.allow.clone(),
-        );
-        context.set_web_process_extensions_initialization_user_data(&paths.to_variant());
-        Some(context)
-    });
-    if extension.is_none() {
-        eprintln!(
-            "uberweb: adblock: {EXTENSION} not found, so only the content blocker \
-             blocks: no scriptlets, redirects or procedural filters"
-        );
-    }
-
     let http = soup::Session::new();
     http.set_user_agent("uberweb");
     let blocker = Rc::new(Blocker {
@@ -135,27 +129,16 @@ pub fn attach(settings: &Adblock, content: &webkit6::UserContentManager) {
     });
 }
 
-/// The folder with the web process extension: `../lib/uberweb` from the
-/// executable when installed, or the executable's own folder in a Cargo
-/// build.
-fn extension_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bin = exe.parent()?;
-    [bin.join("../lib/uberweb"), bin.to_path_buf()]
-        .into_iter()
-        .find(|dir| dir.join(EXTENSION).is_file())
-}
-
 /// Where lists, uBO's resources and compiled rules are cached.
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     config::cache_dir().join("adblock")
 }
 
-fn engine_path() -> PathBuf {
+pub fn engine_path() -> PathBuf {
     dir().join("engine.dat")
 }
 
-fn resources_path() -> PathBuf {
+pub fn resources_path() -> PathBuf {
     dir().join("resources.json")
 }
 
@@ -317,8 +300,9 @@ impl Blocker {
                 }
             }
         }
+        // uBO's resources are for the extension, and Chromium's blocking.
         let extension = self.extension.is_some();
-        if extension && let Err(e) = self.update_ubo().await {
+        if let Err(e) = self.update_ubo().await {
             if ubo_dir().exists() {
                 eprintln!("uberweb: adblock: can't update uBlock Origin's resources: {e}");
             } else {
@@ -344,6 +328,7 @@ impl Blocker {
                             None,
                         ));
                     }
+                    RELOADED.with_borrow(|listeners| listeners.iter().for_each(|f| f()));
                     let stamp = Stamp {
                         settings,
                         rules,
@@ -418,8 +403,9 @@ impl Blocker {
 }
 
 /// Reads the lists in `files` and uBO's resources, and if they changed since
-/// the `loaded` rules, makes the content-blocker rules and, with the
-/// `extension`, saves the engine and resources for it. Returns problems to
+/// the `loaded` rules, saves the engine and resources for the extension and
+/// Chromium, and makes the content-blocker rules: blocking requests too
+/// without the `extension`. Returns problems to
 /// report, and the rules if there are new ones.
 fn compile_lists(
     files: &[(PathBuf, bool)],
@@ -447,7 +433,7 @@ fn compile_lists(
     if lists.is_empty() {
         return (problems, None);
     }
-    let resources = if extension && ubo_dir().exists() {
+    let resources = if ubo_dir().exists() {
         resources::assemble(&ubo_dir()).unwrap_or_else(|e| {
             problems.push(e);
             Vec::new()
@@ -462,12 +448,11 @@ fn compile_lists(
         return (problems, None);
     }
 
-    if extension {
-        let saved = write_whole(&engine_path(), &convert::engine(&lists))
-            .and_then(|()| write_whole(&resources_path(), &resources));
-        if let Err(e) = saved {
-            problems.push(e);
-        }
+    // For the extension and for Chromium.
+    let saved = write_whole(&engine_path(), &convert::engine(&lists))
+        .and_then(|()| write_whole(&resources_path(), &resources));
+    if let Err(e) = saved {
+        problems.push(e);
     }
     match convert::content_blocker(&lists, allow, !extension) {
         Ok(parts) => (problems, Some(Compiled { rules, parts })),

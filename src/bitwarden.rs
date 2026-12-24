@@ -28,15 +28,13 @@ use std::rc::Rc;
 use adw::prelude::*;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use webkit6::prelude::WebViewExt;
 use webkit6::{gio, glib, gtk};
 
 use crate::config::Config;
+use crate::tab::Tab;
 use crate::toasts;
 
 const FILL_JS: &str = include_str!("fill.js");
-/// The script world fill.js runs in, apart from the page's scripts.
-const WORLD: &str = "uberweb-bitwarden";
 /// The environment variable the master password is handed to bw in, so it
 /// isn't in bw's arguments, which other processes can read.
 const PASSWORD_ENV: &str = "UBERWEB_BW_PASSWORD";
@@ -196,17 +194,17 @@ impl Vault {
 
     /// Fills `what` into `view`'s page from the login for its site, asking
     /// which when there are several, or none. Problems are told in a toast.
-    pub fn fill(self: &Rc<Self>, view: &webkit6::WebView, what: Fill) {
+    pub fn fill(self: &Rc<Self>, tab: &Rc<Tab>, what: Fill) {
         if self.busy.replace(true) {
             return;
         }
         let vault = self.clone();
-        let view = view.clone();
+        let tab = tab.clone();
         glib::spawn_future_local(async move {
-            let result = vault.run_fill(&view, what).await;
+            let result = vault.run_fill(&tab, what).await;
             vault.busy.set(false);
             if let Err(e) = result {
-                vault.toast(Some(&view), &format!("Bitwarden: {e}"));
+                vault.toast(Some(&tab.widget()), &format!("Bitwarden: {e}"));
             }
         });
     }
@@ -258,11 +256,11 @@ impl Vault {
     /// Tells, in a toast, that `view`'s page has a login form or a 2FA
     /// code field Bitwarden can fill. Says nothing while the vault is
     /// locked, so loading a page never asks for the master password.
-    pub fn hint(self: &Rc<Self>, view: &webkit6::WebView) {
+    pub fn hint(self: &Rc<Self>, tab: &Rc<Tab>) {
         if !self.enabled || !self.hint {
             return;
         }
-        let Some(page) = page_uri(view) else {
+        let Some(page) = page_uri(tab) else {
             return;
         };
         let (logins, codes) = match self.logins.borrow().as_ref() {
@@ -276,32 +274,24 @@ impl Vault {
             return;
         }
         let vault = self.clone();
-        let view = view.clone();
+        let tab = tab.clone();
         glib::spawn_future_local(async move {
-            let args = glib::VariantDict::new(None);
-            args.insert("op", "probe");
-            let found = view
-                .call_async_javascript_function_future(
-                    FILL_JS,
-                    Some(&args.end()),
-                    Some(WORLD),
-                    None,
-                )
+            let found = tab
+                .call(FILL_JS, &[("op", "probe")])
                 .await
-                .map(|found| found.to_str())
                 .unwrap_or_default();
-            if !page_uri(&view).is_some_and(|now| same_site(&now, &page)) {
+            if !page_uri(&tab).is_some_and(|now| same_site(&now, &page)) {
                 return;
             }
             match found.as_str() {
-                "password" => vault.show_hint(&view, &page, Fill::Login, logins),
-                "code" if codes > 0 => vault.show_hint(&view, &page, Fill::Totp, codes),
+                "password" => vault.show_hint(&tab, &page, Fill::Login, logins),
+                "code" if codes > 0 => vault.show_hint(&tab, &page, Fill::Totp, codes),
                 _ => {}
             }
         });
     }
 
-    fn show_hint(&self, view: &webkit6::WebView, page: &glib::Uri, what: Fill, count: usize) {
+    fn show_hint(&self, tab: &Tab, page: &glib::Uri, what: Fill, count: usize) {
         let host = page.host().unwrap_or_default();
         let (thing, keys, action) = match what {
             Fill::Login => ("login", &self.login_keys, "win.fill-login"),
@@ -325,15 +315,16 @@ impl Vault {
         if let Some(old) = self.hint_toast.replace(Some(toast.clone())) {
             old.dismiss();
         }
-        toasts::show(Some(view.upcast_ref()), toast);
+        toasts::show(Some(&tab.widget()), toast);
     }
 
     fn toast(&self, near: Option<&impl IsA<gtk::Widget>>, message: &str) {
         toasts::say(near.map(|w| w.upcast_ref()), message);
     }
 
-    async fn run_fill(self: &Rc<Self>, view: &webkit6::WebView, what: Fill) -> Result<(), String> {
-        let page = page_uri(view).ok_or("this page has no site to fill a login for")?;
+    async fn run_fill(self: &Rc<Self>, tab: &Rc<Tab>, what: Fill) -> Result<(), String> {
+        let page = page_uri(tab).ok_or("this page has no site to fill a login for")?;
+        let view = &tab.widget();
         if !self.unlock(view).await? {
             return Ok(());
         }
@@ -382,7 +373,7 @@ impl Vault {
             },
         };
 
-        let args = glib::VariantDict::new(None);
+        let mut args: Vec<(&str, String)> = Vec::new();
         let mut item = None;
         let mut code = String::new();
         match what {
@@ -390,9 +381,9 @@ impl Vault {
                 let value = self.get_item(&login.id).await?;
                 let field =
                     |name: &str| value["login"][name].as_str().unwrap_or_default().to_owned();
-                args.insert("op", "login");
-                args.insert("username", field("username"));
-                args.insert("password", field("password"));
+                args.push(("op", "login".to_owned()));
+                args.push(("username", field("username")));
+                args.push(("password", field("password")));
                 item = Some(value);
             }
             Fill::Totp => {
@@ -400,21 +391,21 @@ impl Vault {
                     .request("GET", &format!("/object/totp/{}", login.id), None)
                     .await?;
                 code = totp["data"].as_str().unwrap_or_default().trim().to_owned();
-                args.insert("op", "totp");
-                args.insert("code", &code);
+                args.push(("op", "totp".to_owned()));
+                args.push(("code", code.clone()));
             }
         }
 
         // The dialogs may have taken a while: fill only if the tab is still
         // on the same site.
-        if !page_uri(view).is_some_and(|now| same_site(&now, &page)) {
+        if !page_uri(tab).is_some_and(|now| same_site(&now, &page)) {
             return Err("the page changed before the login could be filled".to_owned());
         }
-        let filled = view
-            .call_async_javascript_function_future(FILL_JS, Some(&args.end()), Some(WORLD), None)
+        let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let filled = tab
+            .call(FILL_JS, &args)
             .await
-            .map_err(|e| format!("can't fill the page: {e}"))?
-            .to_str();
+            .map_err(|e| format!("can't fill the page: {e}"))?;
         let no_field = filled.is_empty();
         if no_field && what == Fill::Totp {
             // For code fields the page doesn't let fill.js find, like ones
@@ -954,9 +945,9 @@ fn add_uri(item: &mut serde_json::Value, site: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The view's address, if it has a host logins can be for.
-fn page_uri(view: &webkit6::WebView) -> Option<glib::Uri> {
-    let uri = glib::Uri::parse(&view.uri()?, glib::UriFlags::NONE).ok()?;
+/// The tab's address, if it has a host logins can be for.
+fn page_uri(tab: &Tab) -> Option<glib::Uri> {
+    let uri = glib::Uri::parse(&tab.uri()?, glib::UriFlags::NONE).ok()?;
     uri.host().filter(|h| !h.is_empty())?;
     Some(uri)
 }
@@ -1015,7 +1006,7 @@ fn uri_matches(entry_uri: &str, page: &glib::Uri) -> bool {
 /// whether to add the site to the picked login; it's returned with the
 /// login.
 async fn choose(
-    view: &webkit6::WebView,
+    view: &gtk::Widget,
     heading: &str,
     body: Option<&str>,
     mut logins: Vec<Login>,

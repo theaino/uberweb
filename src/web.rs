@@ -11,6 +11,7 @@ use adw::prelude::*;
 use webkit6::{CookiePersistentStorage, gio, glib, gtk, prelude::*};
 
 use crate::config::{self, Config, Permission};
+use crate::tab::Context;
 use crate::toasts;
 
 /// The session that every tab shares: cookies, site storage and cache.
@@ -72,27 +73,9 @@ pub fn handle_downloads(session: &webkit6::NetworkSession, folder: PathBuf) {
         download.connect_finished({
             let near = near.clone();
             move |download| {
-                let Some(path) = download.destination().map(PathBuf::from) else {
-                    return;
-                };
-                let toast = adw::Toast::builder()
-                    .title(format!("Downloaded {}", file_name(&path)))
-                    .use_markup(false)
-                    .button_label("Open")
-                    .build();
-                let window = near
-                    .as_ref()
-                    .and_then(|w| w.root())
-                    .and_downcast::<gtk::Window>()
-                    .or_else(toasts::active_window);
-                toast.connect_button_clicked(move |_| {
-                    gtk::FileLauncher::new(Some(&gio::File::for_path(&path))).launch(
-                        window.as_ref(),
-                        None::<&gio::Cancellable>,
-                        |_| {},
-                    );
-                });
-                toasts::show(near.as_ref(), toast);
+                if let Some(path) = download.destination().map(PathBuf::from) {
+                    downloaded(near.as_ref(), path);
+                }
             }
         });
         download.connect_failed(move |_, error| {
@@ -103,8 +86,30 @@ pub fn handle_downloads(session: &webkit6::NetworkSession, folder: PathBuf) {
     });
 }
 
+/// Tells that `path` was downloaded, with a button that opens it, in the
+/// window of `near`.
+pub fn downloaded(near: Option<&gtk::Widget>, path: PathBuf) {
+    let toast = adw::Toast::builder()
+        .title(format!("Downloaded {}", file_name(&path)))
+        .use_markup(false)
+        .button_label("Open")
+        .build();
+    let window = near
+        .and_then(|w| w.root())
+        .and_downcast::<gtk::Window>()
+        .or_else(toasts::active_window);
+    toast.connect_button_clicked(move |_| {
+        gtk::FileLauncher::new(Some(&gio::File::for_path(&path))).launch(
+            window.as_ref(),
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
+    });
+    toasts::show(near, toast);
+}
+
 /// `folder/name`, or `folder/name (2).ext` and so on if that exists.
-fn unique_path(folder: &Path, suggested: &str) -> PathBuf {
+pub fn unique_path(folder: &Path, suggested: &str) -> PathBuf {
     // Only the last component, so a suggested name can't leave the folder.
     let name = Path::new(suggested)
         .file_name()
@@ -123,7 +128,7 @@ fn unique_path(folder: &Path, suggested: &str) -> PathBuf {
         .unwrap()
 }
 
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -202,12 +207,11 @@ fn parse_answer(line: &str) -> Option<((String, Permission), bool)> {
     (!host.is_empty() && fields.next().is_none()).then(|| ((host.to_owned(), permission), allow))
 }
 
-/// Answers a permission request from the config, then from earlier answers,
-/// or asks if neither says. Returns whether the request was handled;
-/// unhandled kinds of requests get WebKit's default answer.
-pub fn decide_permission(
-    config: &Config,
-    answers: &Rc<Answers>,
+/// Answers a WebKit permission request; see [`decide_permission`]. Returns
+/// whether the request was handled; unhandled kinds of requests get
+/// WebKit's default answer.
+pub fn decide_webkit_permission(
+    ctx: &Context,
     view: &webkit6::WebView,
     request: &webkit6::PermissionRequest,
 ) -> bool {
@@ -220,22 +224,43 @@ pub fn decide_permission(
         .and_then(|uri| glib::Uri::parse(&uri, glib::UriFlags::NONE).ok())
         .and_then(|uri| uri.host())
         .map_or_else(String::new, |h| h.to_string());
+    let request = request.clone();
+    decide_permission(ctx, view.upcast_ref(), host, wanted, move |allow| {
+        if allow {
+            request.allow();
+        } else {
+            request.deny();
+        }
+    });
+    true
+}
+
+/// Answers a request of the page at `host`, shown in `near`, for the
+/// `wanted` permissions, with `reply(allowed)`: from the config, then from
+/// earlier answers, or by asking if neither says.
+pub fn decide_permission(
+    ctx: &Context,
+    near: &gtk::Widget,
+    host: String,
+    wanted: Vec<Permission>,
+    reply: impl FnOnce(bool) + 'static,
+) {
     let decided: Vec<_> = wanted
         .iter()
         .map(|p| {
-            config
+            ctx.config
                 .permissions
                 .get(&host)
                 .and_then(|site| site.get(p))
                 .copied()
-                .or_else(|| answers.get(&host, *p))
+                .or_else(|| ctx.answers.get(&host, *p))
         })
         .collect();
 
     if decided.contains(&Some(false)) {
-        request.deny();
+        reply(false);
     } else if decided.iter().all(|a| *a == Some(true)) {
-        request.allow();
+        reply(true);
     } else {
         let unanswered = wanted
             .iter()
@@ -243,9 +268,8 @@ pub fn decide_permission(
             .filter(|(_, a)| a.is_none())
             .map(|(p, _)| *p)
             .collect();
-        ask(answers, view, host, &wanted, unanswered, request);
+        ask(&ctx.answers, near, host, &wanted, unanswered, reply);
     }
-    true
 }
 
 fn permissions_for(request: &webkit6::PermissionRequest) -> Vec<Permission> {
@@ -275,11 +299,11 @@ fn permissions_for(request: &webkit6::PermissionRequest) -> Vec<Permission> {
 /// `unanswered` ones.
 fn ask(
     answers: &Rc<Answers>,
-    view: &webkit6::WebView,
+    near: &gtk::Widget,
     host: String,
     wanted: &[Permission],
     unanswered: Vec<Permission>,
-    request: &webkit6::PermissionRequest,
+    reply: impl FnOnce(bool) + 'static,
 ) {
     let what = match wanted {
         [Permission::Screen] => "share your screen".to_owned(),
@@ -304,15 +328,13 @@ fn ask(
         .build();
     dialog.add_responses(&[("deny", "Deny"), ("allow", "Allow")]);
     dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
-    let request = request.clone();
     let answers = answers.clone();
-    let near = view.clone().upcast::<gtk::Widget>();
+    let reply = std::cell::Cell::new(Some(reply));
+    let toast_near = near.clone();
     dialog.connect_response(None, move |_, response| {
         let allow = response == "allow";
-        if allow {
-            request.allow();
-        } else {
-            request.deny();
+        if let Some(reply) = reply.take() {
+            reply(allow);
         }
         if host.is_empty() {
             return;
@@ -320,14 +342,25 @@ fn ask(
         for permission in &unanswered {
             if let Err(e) = answers.set(&host, *permission, allow) {
                 toasts::say(
-                    Some(&near),
+                    Some(&toast_near),
                     &format!("Can't save the answer, so it lasts until uberweb closes: {e}"),
                 );
                 break;
             }
         }
     });
-    dialog.present(Some(view));
+    dialog.present(Some(near));
+}
+
+/// The style sheet that colors find matches.
+pub fn find_css(colors: &config::FindColors) -> String {
+    let rule = |name: &str, c: &config::Colors| {
+        format!(
+            "::highlight({name}) {{ background-color: {}; color: {}; }}\n",
+            c.background, c.text
+        )
+    };
+    rule("uberweb-match", &colors.matches) + &rule("uberweb-current", &colors.current)
 }
 
 #[cfg(test)]

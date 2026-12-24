@@ -51,6 +51,7 @@ pub const ACTIONS: &[(&str, &[&str])] = &[
     ("fill-totp", &["<Control><Shift>o"]),
     ("bitwarden-sync", &["<Control><Shift>y"]),
     ("devtools", &["F12", "<Control><Shift>i"]),
+    ("switch-engine", &["<Control><Shift>e"]),
 ];
 
 /// A mouse button, with the modifiers held while clicking it, bound to an action.
@@ -209,6 +210,83 @@ impl Default for Bitwarden {
     }
 }
 
+/// The engines a tab can show its page with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Engine {
+    WebKit,
+    Chromium,
+}
+
+impl Engine {
+    pub const ALL: [(Self, &str); 2] = [(Self::WebKit, "webkit"), (Self::Chromium, "chromium")];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(e, _)| *e == self).unwrap().1
+    }
+
+    /// The name shown to people.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::WebKit => "WebKit",
+            Self::Chromium => "Chromium",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(e, _)| *e)
+    }
+}
+
+/// Which engine shows which site: the config's `engine` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Engines {
+    /// For sites nothing else picks an engine for.
+    pub default: Engine,
+    /// Whether a WebKit tab switches to Chromium when its page wants to
+    /// play DRM video, and the site is remembered for Chromium.
+    pub drm_switch: bool,
+    /// Sites, subdomains included, that always open with an engine.
+    /// Lowercase ASCII (punycode).
+    pub sites: Vec<(String, Engine)>,
+    /// The Widevine CDM folder in Chrome's layout (with manifest.json and
+    /// `_platform_specific/`), which Chromium plays DRM video with. `None`
+    /// without one.
+    pub widevine: Option<PathBuf>,
+}
+
+impl Default for Engines {
+    fn default() -> Self {
+        Self {
+            default: Engine::WebKit,
+            drm_switch: true,
+            sites: Vec::new(),
+            // Where the build found it: the Nix package's.
+            widevine: option_env!("UBERWEB_WIDEVINE").map(PathBuf::from),
+        }
+    }
+}
+
+impl Engines {
+    /// The engine `sites` gives `host`: the one of its longest matching
+    /// site, so a subdomain can differ from its domain.
+    pub fn pinned(&self, host: &str) -> Option<Engine> {
+        self.sites
+            .iter()
+            .filter(|(site, _)| host_matches(host, site))
+            .max_by_key(|(site, _)| site.len())
+            .map(|(_, engine)| *engine)
+    }
+}
+
+/// Whether `host` is `site` or one of its subdomains. Both lowercase.
+pub fn host_matches(host: &str, site: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == site
+        || host
+            .strip_suffix(site)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
 /// The text fields `select-on-focus` names.
 #[derive(Clone, Copy)]
 enum Field {
@@ -251,6 +329,7 @@ pub struct Config {
     pub find: FindColors,
     pub adblock: Adblock,
     pub bitwarden: Bitwarden,
+    pub engine: Engines,
     /// Text fields that select all their text when focused.
     pub select_on_focus: SelectOnFocus,
     /// `(action, accelerators)`, one entry per action in [`ACTIONS`].
@@ -281,6 +360,7 @@ impl Default for Config {
             find: FindColors::default(),
             adblock: Adblock::default(),
             bitwarden: Bitwarden::default(),
+            engine: Engines::default(),
             select_on_focus: SelectOnFocus {
                 address: true,
                 find: true,
@@ -444,6 +524,7 @@ fn parse(text: &str) -> Result<Config, Error> {
             "find" => parse_find(node, &mut config.find)?,
             "adblock" => parse_adblock(node, &mut config.adblock)?,
             "bitwarden" => parse_bitwarden(node, &mut config.bitwarden)?,
+            "engine" => parse_engine(node, &mut config.engine)?,
             "select-on-focus" => {
                 let mut fields = SelectOnFocus::default();
                 for name in strings(node)? {
@@ -716,6 +797,71 @@ fn parse_adblock(node: &KdlNode, adblock: &mut Adblock) -> Result<(), Error> {
                     offset,
                     format!(
                         "unknown `adblock` setting `{name}`; known: enabled, lists, allow, update-days"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `engine { default "webkit"|"chromium"; drm-switch #true|#false;
+/// sites { "<host>" "<engine>"... }; widevine "<folder>" }`.
+fn parse_engine(node: &KdlNode, engines: &mut Engines) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for child in block(node)?.nodes() {
+        let offset = child.span().offset();
+        let name = child.name().value();
+        if !seen.insert(name) {
+            return Err(error(offset, format!("`{name}` is set twice")));
+        }
+        match name {
+            "default" => {
+                engines.default = one_of(offset, &single_string(child)?, &Engine::ALL)?;
+            }
+            "drm-switch" => {
+                engines.drm_switch = single_value(child, "#true or #false", KdlValue::as_bool)?;
+            }
+            "sites" => {
+                let mut sites: Vec<(String, Engine)> = Vec::new();
+                for site in block(child)?.nodes() {
+                    let offset = site.span().offset();
+                    let host = parse_host(offset, site.name().value())?;
+                    let engine = match strings(site)?.as_slice() {
+                        [engine] => one_of(offset, engine, &Engine::ALL)?,
+                        _ => {
+                            return Err(error(
+                                offset,
+                                format!("`{host}` takes one engine, like \"chromium\""),
+                            ));
+                        }
+                    };
+                    if sites.iter().any(|(h, _)| *h == host) {
+                        return Err(error(offset, format!("`{host}` is listed twice")));
+                    }
+                    sites.push((host, engine));
+                }
+                engines.sites = sites;
+            }
+            "widevine" => {
+                let value = single_string(child)?;
+                let path: PathBuf = match value.strip_prefix("~/") {
+                    Some(rest) => glib::home_dir().join(rest),
+                    None => value.into(),
+                };
+                if !path.is_absolute() {
+                    return Err(error(
+                        offset,
+                        "`widevine` must be an absolute path or start with ~/",
+                    ));
+                }
+                engines.widevine = Some(path);
+            }
+            _ => {
+                return Err(error(
+                    offset,
+                    format!(
+                        "unknown `engine` setting `{name}`; known: default, drm-switch, sites, widevine"
                     ),
                 ));
             }
@@ -1072,6 +1218,19 @@ mod tests {
     }
 
     #[test]
+    fn example_engine_is_the_default() {
+        let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
+        let node = document.get("engine").unwrap();
+        let mut engines = Engines {
+            default: Engine::Chromium,
+            drm_switch: false,
+            ..Engines::default()
+        };
+        parse_engine(node, &mut engines).map_err(|e| e.message).unwrap();
+        assert_eq!(engines, Engines::default());
+    }
+
+    #[test]
     fn example_adblock_is_the_default() {
         // Only this block: the `keys` block needs GTK.
         let document: KdlDocument = include_str!("../config.example.kdl").parse().unwrap();
@@ -1158,6 +1317,33 @@ mod tests {
         assert!(message("bitwarden { command \"\" }").contains("empty"));
         assert!(message("bitwarden { user \"a@b\" }").contains("unknown"));
         assert!(message("bitwarden #true").contains("block"));
+    }
+
+    #[test]
+    fn reads_engines() {
+        assert_eq!(parse("").ok().unwrap().engine, Engines::default());
+        let config = parse(
+            "engine {\n  default \"chromium\"\n  drm-switch #false\n  sites {\n    \"Netflix.com\" \"chromium\"\n    \"help.netflix.com\" \"webkit\"\n  }\n  widevine \"/opt/WidevineCdm\"\n}",
+        )
+        .ok()
+        .unwrap();
+        let engines = config.engine;
+        assert_eq!(engines.default, Engine::Chromium);
+        assert!(!engines.drm_switch);
+        assert_eq!(engines.widevine, Some(PathBuf::from("/opt/WidevineCdm")));
+        assert_eq!(engines.pinned("www.netflix.com"), Some(Engine::Chromium));
+        assert_eq!(engines.pinned("netflix.com"), Some(Engine::Chromium));
+        assert_eq!(engines.pinned("help.netflix.com"), Some(Engine::WebKit));
+        assert_eq!(engines.pinned("a.help.netflix.com"), Some(Engine::WebKit));
+        assert_eq!(engines.pinned("notnetflix.com"), None);
+        assert!(message("engine { default \"gecko\" }").contains("\"webkit\""));
+        assert!(message("engine { sites { \"a.test\" } }").contains("one engine"));
+        assert!(message("engine { sites { \"a.test\" \"servo\" } }").contains("\"chromium\""));
+        assert!(message("engine { sites { \"a.test\" \"webkit\"; \"A.test\" \"chromium\" } }").contains("twice"));
+        assert!(message("engine { sites { \"https://a.test\" \"webkit\" } }").contains("host name"));
+        assert!(message("engine { widevine \"cdm\" }").contains("absolute"));
+        assert!(message("engine { drm-switch 1 }").contains("#true"));
+        assert!(message("engine { gecko #true }").contains("unknown"));
     }
 
     #[test]

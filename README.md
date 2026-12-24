@@ -1,7 +1,8 @@
 # uberweb
 
-A minimal web browser: GTK4 and libadwaita around WebKitGTK, configured by a
-single declarative KDL file.
+A minimal web browser: GTK4 and libadwaita around two engines, WebKitGTK and
+Chromium (through CEF, for DRM video), configured by a single declarative KDL
+file.
 
 ```sh
 nix develop          # or let direnv load the flake
@@ -50,6 +51,7 @@ programs.uberweb = {
     zoom = 1.25;
     scroll-zoom = false; # off; a string sets the modifiers
     find.match = { background = "#ffe14d"; text = "#000000"; };
+    engine.sites."open.spotify.com" = "chromium";
     adblock.lists = [ "https://easylist.to/easylist/easylist.txt" ./my-filters.txt ];
     bitwarden = { enabled = true; command = lib.getExe pkgs.bitwarden-cli; };
     permissions."meet.jit.si" = { camera = "allow"; microphone = "allow"; };
@@ -60,6 +62,31 @@ programs.uberweb = {
   '';
 };
 ```
+
+## Engines
+
+Pages are shown by WebKit, or by Chromium, which plays DRM video (Widevine:
+Netflix, Spotify and the like) that WebKit can't. The `engine` block sets
+the `default` one and the `sites` that always open with the other. When a
+page in WebKit goes to play DRM video, the tab switches to Chromium and
+the site is remembered for it, in `engines.tsv` in the data folder (delete a
+line to forget one; `drm-switch #false` turns this off). Sites that turn
+WebKit away before they ask for DRM, like Netflix, can't be noticed: list them
+in `sites`. Tabs whose page the
+other engine shows have a mark. `switch-engine` (Ctrl+Shift+E) opens the
+current page with the other engine, and keeps the tab in it until it is
+switched back.
+
+A tab switches engines as it goes from one site to another, and Back and
+Forward cross over. Cookies are copied between the engines both ways, so
+logins carry over; history, permissions, downloads and Bitwarden are
+uberweb's own and the same in both. Other site data, like local storage, is
+each engine's. Chromium starts when a tab first needs it, in the same
+process (its helpers are uberweb itself), and keeps its profile in
+`chromium/` in the data folder.
+
+The build needs CEF: `nix develop` sets `CEF_PATH` to the flake's, which
+also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
 
 ## Browsing
 
@@ -126,4 +153,6 @@ programs.uberweb = {
   either, or `mute` (Ctrl+M), mutes the tab.
 - `devtools` (F12 or Ctrl+Shift+I) opens or closes WebKit's Web Inspector
   for the current tab; Inspect Element in the context menu opens it too.
+  Chromium tabs have none, as CEF can't draw its developer tools off-screen:
+  `switch-engine` opens the page in WebKit.
 - Printing and fullscreen video work as usual; see the `keys` block for the shortcuts.

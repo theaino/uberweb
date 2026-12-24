@@ -57,6 +57,33 @@ cookies "no-third-party"
 // Folder downloads are saved to. Defaults to the XDG download folder.
 // downloads "~/Downloads"
 
+// The two engines: WebKit (WebKitGTK) and Chromium (CEF), which plays DRM
+// video (Widevine) that WebKit can't. Each tab shows its page with one of
+// them, and switches when it goes to a site of the other; a tab shown by
+// the engine that isn't `default` has a mark. Cookies are copied between
+// them both ways, and both use uberweb's history, permissions, downloads
+// and Bitwarden. Other site data (local storage, caches) is each engine's
+// own. Chromium is only started when a tab first needs it.
+engine {
+    // For sites nothing below picks an engine for: "webkit" or "chromium".
+    default "webkit"
+    // When a page in WebKit goes to play DRM video, the tab switches to
+    // Chromium and the site is remembered for it (in the data folder's
+    // engines.tsv, which `sites` wins over). Sites that turn WebKit away
+    // before they ask for DRM, like Netflix, need to be in `sites`.
+    drm-switch #true
+    // Sites, subdomains included, that always open with an engine. The
+    // longest match wins, so a subdomain can differ from its domain.
+    sites {
+        // "netflix.com" "chromium"
+        // "help.netflix.com" "webkit"
+    }
+    // The Widevine CDM folder, in Chrome's layout (manifest.json and
+    // _platform_specific/). The Nix package has its own; without one,
+    // Chromium can't play DRM video either.
+    // widevine "/opt/WidevineCdm"
+}
+
 // Ad and tracker blocking, with filter lists in uBlock Origin / Adblock Plus
 // syntax or hosts-file syntax, applied by adblock-rust (Brave's engine) and
 // WebKit's content blocker: blocking, redirects, $removeparam, scriptlets
@@ -171,4 +198,7 @@ keys {
     // Opens or closes the Web Inspector. Inspect Element in the context
     // menu opens it too.
     devtools "F12" "<Control><Shift>i"
+    // Opens the page with the other engine; the tab stays in it until
+    // switched back.
+    switch-engine "<Control><Shift>e"
 }

@@ -22,8 +22,7 @@ const EXTENSION: &str = "libuberweb_webext.so";
 const DRM_MESSAGE: &str = "drm";
 
 /// What every WebKit view shares: the network session (cookies, site
-/// storage, cache), settings, and the user content: find highlight colors
-/// and the ad blocking rules.
+/// storage, cache), settings, and the user content: the ad blocking rules.
 pub struct Shared {
     pub session: webkit6::NetworkSession,
     pub settings: webkit6::Settings,
@@ -38,14 +37,6 @@ impl Shared {
         web::handle_downloads(&session, config.downloads.clone());
 
         let content = webkit6::UserContentManager::new();
-        content.add_style_sheet(&webkit6::UserStyleSheet::new(
-            &web::find_css(&config.find),
-            webkit6::UserContentInjectedFrames::AllFrames,
-            // At user level WebKit ignores the text `color` of highlights.
-            webkit6::UserStyleLevel::Author,
-            &[],
-            &[],
-        ));
         // WebKit drops a script world that nothing refers to, and find.js
         // keeps its state in its world between calls. A script for the
         // world keeps it alive.

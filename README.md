@@ -145,7 +145,8 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
 - The mouse side buttons go back and forward. Any mouse button, with or
   without modifiers, can be bound to an action in the `keys` block.
 - Find in page shows "current/total" and marks the current match in its own
-  color (`find` in the config). It doesn't search inside iframes.
+  color (`find` in the config). Enter and Shift+Enter go to the next and
+  previous match. It searches text fields too, but not iframes.
 - Ctrl+scroll zooms (`scroll-zoom`), as do the zoom keys. While a tab's zoom
   differs from the configured `zoom`, the address bar shows it; clicking it
   resets the zoom.

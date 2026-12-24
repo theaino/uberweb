@@ -1,6 +1,6 @@
 //! What runs in Chromium's page processes: uBO's scriptlets and the
-//! cosmetic filters, the find highlight colors, telling when a page plays
-//! audio, and running uberweb's scripts ([`crate::tab::Tab::call`]).
+//! cosmetic filters, telling when a page plays audio, and running
+//! uberweb's scripts ([`crate::tab::Tab::call`]).
 //!
 //! The processes are sandboxed and can't read uberweb's files, so the ad
 //! blocking engine comes with each browser that is made, as its extra
@@ -152,10 +152,6 @@ pub fn extra_info(config: &Config) -> Option<DictionaryValue> {
     let block = crate::adblock::enabled(&config.adblock);
     let generation = GENERATION.with(Cell::get);
     dict.set_int(Some(&key("generation")), generation);
-    dict.set_string(
-        Some(&key("find-css")),
-        Some(&CefString::from(crate::web::find_css(&config.find).as_str())),
-    );
     let files = block.then(|| {
         EXTRA.with(|extra| {
             let mut extra = extra.borrow_mut();
@@ -193,7 +189,6 @@ struct State {
     generation: i32,
     engine: Option<adblock::Engine>,
     allow: Vec<String>,
-    find_css: String,
 }
 
 thread_local! {
@@ -235,7 +230,6 @@ fn browser_created(extra: &DictionaryValue) {
     let generation = extra.int(Some(&key("generation")));
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        state.find_css = string(&extra.string(Some(&key("find-css"))));
         if state.generation == generation {
             return;
         }
@@ -352,15 +346,6 @@ fn v8_string(s: &str) -> Option<V8Value> {
 fn context_created(frame: &Frame, context: &V8Context, page: &str) {
     let url = string(&frame.url());
     if frame.is_main() == 1 {
-        let css = STATE.with(|s| s.borrow().find_css.clone());
-        let css = serde_json::to_string(&css).expect("serializes");
-        eval(
-            context,
-            &format!(
-                "(function (css) {{ const s = new CSSStyleSheet(); s.replaceSync(css); \
-                 document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }})({css});"
-            ),
-        );
         apply(context, AUDIO_JS, &[native("report", Report::new(frame.clone()))]);
     }
     if !url.starts_with("http://") && !url.starts_with("https://") {

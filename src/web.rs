@@ -352,7 +352,7 @@ fn ask(
     dialog.present(Some(near));
 }
 
-/// The style sheet that colors find matches.
+/// The style sheet that colors find matches, which find.js adds to the page.
 pub fn find_css(colors: &config::FindColors) -> String {
     let rule = |name: &str, c: &config::Colors| {
         format!(

@@ -13,7 +13,7 @@ use crate::bitwarden::{Fill, Vault};
 use crate::completion::Completion;
 use crate::config::{self, Config};
 use crate::history::History;
-use crate::tab::{Context, Event, Tab};
+use crate::tab::{Context, Event, Script, Tab};
 use crate::{address, web};
 
 /// What a window action does when triggered.
@@ -29,8 +29,6 @@ const ZOOM_LEVELS: &[f64] = &[
 
 /// Find in page. Run apart from the page's scripts where the engine can.
 const FIND_JS: &str = include_str!("find.js");
-/// find.js stops counting matches here (its `MAX`).
-const FIND_MAX: u32 = 1000;
 
 /// What all windows share: the engines, with cookies and site data and
 /// the ad blocking rules, history, and the Bitwarden vault, which stays
@@ -229,6 +227,8 @@ struct Browser {
     find_tab: RefCell<Option<Rc<Tab>>>,
     /// Counts find requests, so late results of old ones are ignored.
     find_generation: Cell<u64>,
+    /// Colors the matches.
+    find_css: String,
     /// Holds the address entry over the page; shown only while it is used.
     address_popup: adw::Clamp,
     /// Shows the current tab's zoom while it isn't the configured one;
@@ -400,6 +400,7 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         find_status,
         find_tab: RefCell::default(),
         find_generation: Cell::default(),
+        find_css: web::find_css(&config.find),
         address_popup,
         zoom_button,
         closing: Cell::new(false),
@@ -534,6 +535,20 @@ fn new_window(app: &adw::Application, shared: &Rc<Shared>, uris: &[String]) -> R
         let browser = browser.clone();
         move |_| browser.find_step(true)
     });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let browser = browser.clone();
+        move |_, key, _, state| {
+            let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+            if !enter || !state.contains(gdk::ModifierType::SHIFT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            browser.find_step(false);
+            glib::Propagation::Stop
+        }
+    });
+    find_entry.add_controller(keys);
     find_bar.connect_search_mode_enabled_notify({
         let browser = browser.clone();
         move |bar| {
@@ -1197,37 +1212,72 @@ impl Browser {
         // Results of superseded searches are dropped.
         let generation = self.find_generation.get() + 1;
         self.find_generation.set(generation);
-        let script = tab.call(FIND_JS, &[("op", op), ("query", text.as_str())]);
+        let script = self.call_find(&tab, op, &text);
         let browser = self.clone();
         glib::spawn_future_local(async move {
-            let status = script.await;
-            if browser.find_generation.get() != generation {
-                return;
-            }
-            let counts = status.as_deref().ok().and_then(|s| {
-                let (current, count) = s.split_once(' ')?;
-                Some((current.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
-            });
-            let label = match counts {
-                Some((_, 0)) => "No matches".to_owned(),
-                Some((current, count)) if count >= FIND_MAX => format!("{current}/{count}+"),
-                Some((current, count)) => format!("{current}/{count}"),
-                None => "Can't search".to_owned(),
-            };
-            browser.find_status.set_label(&label);
-            if matches!(counts, Some((_, n)) if n > 0) {
-                browser.find_entry.remove_css_class("error");
-            } else {
-                browser.find_entry.add_css_class("error");
+            let mut status = script.await;
+            loop {
+                if browser.find_generation.get() != generation {
+                    return;
+                }
+                browser.show_found(status.as_deref().ok());
+                // The page may change what there is to find.
+                let watch = browser.call_find(&tab, "watch", "");
+                status = watch.await;
+                if status.is_err() {
+                    // The page is gone; the next one is searched once loaded.
+                    return;
+                }
             }
         });
+    }
+
+    fn call_find(&self, tab: &Tab, op: &str, query: &str) -> Script {
+        let mut css = self.find_css.clone();
+        if tab.engine() == config::Engine::WebKit {
+            // WebKit doesn't show highlights on text that can't be selected,
+            // but on the text after it.
+            css.push_str("* { -webkit-user-select: text !important; }");
+        }
+        tab.call(FIND_JS, &[("op", op), ("query", query), ("css", &css)])
+    }
+
+    /// Shows find.js's answer, "<current> <count>", in the find bar.
+    fn show_found(&self, status: Option<&str>) {
+        let counts = status.and_then(|s| {
+            let (current, count) = s.split_once(' ')?;
+            Some((current.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
+        });
+        let label = match counts {
+            Some((_, 0)) => "No matches".to_owned(),
+            Some((current, count)) => format!("{current}/{count}"),
+            None => "Can't search".to_owned(),
+        };
+        self.find_status.set_label(&label);
+        if matches!(counts, Some((_, n)) if n > 0) {
+            self.find_entry.remove_css_class("error");
+        } else {
+            self.find_entry.add_css_class("error");
+        }
+    }
+
+    /// Searches the page `tab` just loaded, if it is being searched.
+    fn find_again(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let searching = self
+            .find_tab
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| Rc::ptr_eq(t, tab));
+        if searching && self.find_bar.is_search_mode() {
+            self.find();
+        }
     }
 
     /// Removes the highlights of the last search.
     fn stop_finding(&self) {
         self.find_generation.set(self.find_generation.get() + 1);
         if let Some(tab) = self.find_tab.take() {
-            let script = tab.call(FIND_JS, &[("op", "clear"), ("query", "")]);
+            let script = self.call_find(&tab, "clear", "");
             glib::spawn_future_local(async move {
                 let _ = script.await;
             });
@@ -1363,6 +1413,9 @@ impl Shared {
             }
             Event::Finished => {
                 if current {
+                    if let Some(browser) = &browser {
+                        browser.find_again(tab);
+                    }
                     self.vault.hint(tab);
                 }
                 return;

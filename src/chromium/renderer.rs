@@ -11,7 +11,7 @@
 //! with what they report through native functions only they hold.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,6 +29,15 @@ pub const REPLY: &str = "uberweb-reply";
 /// Page process to browser: whether the page plays audio now.
 pub const AUDIO: &str = "uberweb-audio";
 
+/// Page process to browser: the page opens a file chooser. Argument: whether
+/// for a folder.
+pub const CHOOSE: &str = "uberweb-choose";
+/// Browser to page process: the paths of the files in the folder chosen for
+/// a frame. Arguments: the id to reply with, paths.
+pub const FOLDER_FILES: &str = "uberweb-folder-files";
+
+/// Lets pages take folders, as in WebKit's extension.
+const FOLDER_JS: &str = include_str!("../../webext/src/folder.js");
 /// Runs procedural filters and hides elements, as in WebKit's extension.
 const COSMETIC_JS: &str = include_str!("../../webext/src/cosmetic.js");
 
@@ -193,6 +202,9 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    /// What takes the paths of the files of the folder a frame last asked
+    /// for, by the frame's identifier.
+    static FOLDERS: RefCell<HashMap<String, (V8Context, V8Value)>> = RefCell::default();
 }
 
 impl State {
@@ -291,6 +303,17 @@ wrap_render_process_handler! {
             }
         }
 
+        fn on_context_released(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _context: Option<&mut V8Context>,
+        ) {
+            if let Some(frame) = frame {
+                FOLDERS.with(|f| f.borrow_mut().remove(&string(&frame.identifier())));
+            }
+        }
+
         fn on_process_message_received(
             &self,
             _browser: Option<&mut Browser>,
@@ -299,10 +322,11 @@ wrap_render_process_handler! {
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
-            if string(&message.name()) != CALL {
-                return 0;
+            match string(&message.name()).as_str() {
+                CALL => call(frame, message),
+                FOLDER_FILES => folder_files(frame, message),
+                _ => return 0,
             }
-            call(frame, message);
             1
         }
     }
@@ -348,6 +372,8 @@ fn context_created(frame: &Frame, context: &V8Context, page: &str) {
     if frame.is_main() == 1 {
         apply(context, AUDIO_JS, &[native("report", Report::new(frame.clone()))]);
     }
+    let ask = native("ask", Ask::new(frame.clone()));
+    apply(context, &format!("({FOLDER_JS})"), &[ask]);
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return;
     }
@@ -384,6 +410,24 @@ fn context_created(frame: &Frame, context: &V8Context, page: &str) {
         let lookup = Lookup::new(Arc::new(resources.exceptions));
         apply(context, GENERIC_JS, &[native("lookup", lookup)]);
     }
+}
+
+/// Gives the page the paths of the files it is about to get.
+fn folder_files(frame: &Frame, message: &ProcessMessage) {
+    let Some(args) = message.argument_list() else { return };
+    let take = FOLDERS.with(|f| f.borrow_mut().remove(&string(&frame.identifier())));
+    if let (Some((context, take)), Some(paths)) = (take, args.list(1)) {
+        context.enter();
+        let list = v8_value_create_array(paths.size() as i32);
+        if let Some(list) = &list {
+            for i in 0..paths.size() {
+                list.set_value_byindex(i as i32, v8_string(&string(&paths.string(i))).as_mut());
+            }
+        }
+        take.execute_function(None, Some(&[list]));
+        context.exit();
+    }
+    send_reply(frame, args.int(0), true, "");
 }
 
 fn call(frame: &Frame, message: &ProcessMessage) {
@@ -468,6 +512,35 @@ wrap_v8_handler! {
             let ok = arg(arguments, 0).is_some_and(|v| v.bool_value() == 1);
             let value = arg(arguments, 1).map(|v| string(&v.string_value())).unwrap_or_default();
             send_reply(&self.frame, self.id, ok, &value);
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct Ask {
+        frame: Frame,
+    }
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let take = arg(arguments, 0).filter(|v| v.is_function() == 1).cloned();
+            let folder = take.is_some();
+            let id = string(&self.frame.identifier());
+            FOLDERS.with(|f| match (v8_context_get_current_context(), take) {
+                (Some(context), Some(take)) => f.borrow_mut().insert(id, (context, take)),
+                _ => f.borrow_mut().remove(&id),
+            });
+            send(&self.frame, CHOOSE, |list| {
+                list.set_bool(0, folder as _);
+            });
             1
         }
     }

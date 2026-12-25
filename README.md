@@ -150,6 +150,10 @@ also has the Widevine CDM (`engine { widevine "..." }` points elsewhere).
   reached through the desktop portal, which asks once itself; if that was
   denied, pages see no camera until it is reset with
   `flatpak permission-remove devices camera dev.uberweb.Uberweb`.
+- Files and folders can be dropped on pages, and folders chosen where a page
+  asks for one (`webkitdirectory`), in both engines. Files a page doesn't
+  take are opened. WebKitGTK does neither itself: uberweb hands pages the
+  files, except pages in frames of other sites, which can't be dropped on.
 - Ctrl+click or middle-click opens a link in a background tab.
 - Ctrl+Tab and Ctrl+Shift+Tab cycle through tabs, Alt+1 to Alt+8 pick one,
   Alt+9 the last; Ctrl+Shift+PgUp/PgDn move the current tab.

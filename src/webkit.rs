@@ -11,7 +11,7 @@ use webkit6::{
 
 use crate::config::Config;
 use crate::tab::{Context, Event, Navigation, Script, Tab, View};
-use crate::{adblock, web};
+use crate::{adblock, files, web};
 
 /// The script world uberweb's own scripts run in, apart from the page's.
 pub const WORLD: &str = "uberweb";
@@ -124,6 +124,7 @@ pub fn new_view(ctx: &Rc<Context>, related: Option<&webkit6::WebView>, tab: &Wea
             .build(),
     };
     connect(ctx, &view, tab);
+    files::connect(&view);
     view
 }
 

@@ -18,7 +18,7 @@ use super::surface::Surface;
 use super::{Complete, input, oneshot, opt_string, string};
 use crate::config::{Engine, Permission};
 use crate::tab::{self, Context, Event, Navigation, Script, Tab};
-use crate::{toasts, web};
+use crate::{files, toasts, web};
 
 thread_local! {
     static VIEWS: RefCell<HashMap<u32, Rc<View>>> = RefCell::default();
@@ -109,6 +109,16 @@ pub struct View {
     /// Scrolling not yet sent, in fractions of pixels.
     scrolled: Cell<(f64, f64)>,
     pointer: Cell<(f64, f64)>,
+    /// Takes files dragged over the page.
+    files: gtk::DropTarget,
+    /// Chromium was told of the files over the page.
+    files_over: Cell<bool>,
+    /// The page would take them where they are.
+    files_wanted: Cell<bool>,
+    /// The frame whose next file chooser is for a folder.
+    folder: RefCell<Option<Frame>>,
+    /// The keys pressed in the page and not released yet.
+    keys_down: RefCell<HashSet<u32>>,
     dialog: RefCell<Option<adw::AlertDialog>>,
 }
 
@@ -153,6 +163,11 @@ impl View {
             composing: Cell::new(false),
             scrolled: Cell::new((0.0, 0.0)),
             pointer: Cell::new((0.0, 0.0)),
+            files: gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY),
+            files_over: Cell::new(false),
+            files_wanted: Cell::new(false),
+            folder: RefCell::default(),
+            keys_down: RefCell::default(),
             dialog: RefCell::default(),
         });
         VIEWS.with(|v| v.borrow_mut().insert(id, view.clone()));
@@ -601,6 +616,7 @@ impl View {
         focus.connect_leave({
             let f = with(|me| {
                 me.im.focus_out();
+                me.keys_down.borrow_mut().clear();
                 if let Some(host) = me.host() {
                     host.set_focus(0);
                 }
@@ -678,6 +694,7 @@ impl View {
             }
         });
         surface.add_controller(keys);
+        self.take_files();
 
         self.im.set_client_widget(Some(surface));
         self.im.connect_commit({
@@ -727,6 +744,124 @@ impl View {
         }
     }
 
+    /// Passes files dragged over the page, and dropped on it, to Chromium.
+    fn take_files(&self) {
+        let me = || self.me.clone();
+        // Chromium wants the files when they enter, not only once dropped.
+        self.files.set_preload(true);
+        self.files.connect_value_notify({
+            let me = me();
+            move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.drag_files();
+                }
+            }
+        });
+        let hover = || {
+            let me = me();
+            move |_: &gtk::DropTarget, x, y| {
+                let Some(me) = me.upgrade() else {
+                    return gdk::DragAction::empty();
+                };
+                me.pointer.set((x, y));
+                me.drag_files();
+                me.files_action()
+            }
+        };
+        self.files.connect_enter(hover());
+        self.files.connect_motion(hover());
+        self.files.connect_leave({
+            let me = me();
+            move |_| {
+                let Some(me) = me.upgrade() else { return };
+                me.files_wanted.set(false);
+                // Not after a drop, which ends the drag for Chromium.
+                if me.files_over.replace(false)
+                    && let Some(host) = me.host()
+                {
+                    host.drag_target_drag_leave();
+                }
+            }
+        });
+        self.files.connect_drop({
+            let me = me();
+            move |_, files, x, y| {
+                let (Some(me), Ok(files)) = (me.upgrade(), files.get::<gdk::FileList>()) else {
+                    return false;
+                };
+                me.pointer.set((x, y));
+                if !me.drag_over(&files) {
+                    return false;
+                }
+                me.files_over.set(false);
+                me.files_wanted.set(false);
+                let Some(host) = me.host() else { return false };
+                me.surface.grab_focus();
+                host.drag_target_drop(Some(&me.drag_event()));
+                true
+            }
+        });
+        self.surface.add_controller(self.files.clone());
+    }
+
+    /// Tells Chromium where the dragged files are, once they are known.
+    fn drag_files(&self) {
+        if let Some(files) = self.files.value_as::<gdk::FileList>() {
+            self.drag_over(&files);
+        }
+    }
+
+    /// Tells Chromium that `files` are at the pointer. `false` if it can't
+    /// take them: none is on this computer, or there's no page yet.
+    fn drag_over(&self, files: &gdk::FileList) -> bool {
+        // The page may want to move them, and is let: the program they come
+        // from is only ever told they were copied, so it doesn't delete them.
+        let every = || DragOperationsMask::from(sys::cef_drag_operations_mask_t::DRAG_OPERATION_EVERY);
+        let Some(host) = self.host() else { return false };
+        if !self.files_over.get() {
+            let paths: Vec<_> = files.files().iter().filter_map(|f| f.path()).collect();
+            let Some(mut data) = drag_data_create().filter(|_| !paths.is_empty()) else {
+                return false;
+            };
+            for path in paths {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                data.add_file(
+                    Some(&CefString::from(path.to_string_lossy().as_ref())),
+                    Some(&CefString::from(name.as_ref())),
+                );
+            }
+            self.files_over.set(true);
+            host.drag_target_drag_enter(Some(&mut data), Some(&self.drag_event()), every());
+        }
+        host.drag_target_drag_over(Some(&self.drag_event()), every());
+        true
+    }
+
+    fn drag_event(&self) -> MouseEvent {
+        self.mouse_event(self.files.current_event_state() | gdk::ModifierType::BUTTON1_MASK)
+    }
+
+    /// What dropping the files where they are would do.
+    fn files_action(&self) -> gdk::DragAction {
+        if self.files_wanted.get() {
+            gdk::DragAction::COPY
+        } else {
+            gdk::DragAction::empty()
+        }
+    }
+
+    /// Chromium answered whether the page wants the files where they are.
+    fn set_files_wanted(&self, wanted: bool) {
+        if !self.files_over.get() || self.files_wanted.replace(wanted) == wanted {
+            return;
+        }
+        // The pointer may not move again to be told then.
+        if let Some(drop) = self.files.current_drop() {
+            let action = self.files_action();
+            drop.status(action, action);
+        }
+    }
+
     fn scroll(&self, scroll: &gtk::EventControllerScroll, dx: f64, dy: f64) {
         let Some(host) = self.host() else { return };
         let state = scroll.current_event_state();
@@ -761,6 +896,13 @@ impl View {
         let Some(host) = self.host() else {
             return glib::Propagation::Proceed;
         };
+        // The Enter that closed a dialog is only released here: Chromium
+        // would take that as Enter on what has the focus.
+        if down {
+            self.keys_down.borrow_mut().insert(code);
+        } else if !self.keys_down.borrow_mut().remove(&code) {
+            return glib::Propagation::Stop;
+        }
         let event = keys.current_event();
         let base = event
             .as_ref()
@@ -945,7 +1087,7 @@ wrap_client! {
         fn on_process_message_received(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _source: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
@@ -961,6 +1103,11 @@ wrap_client! {
                     if let Some(call) = call {
                         call.complete(if args.bool(1) == 1 { Ok(value) } else { Err(value) });
                     }
+                    1
+                }
+                super::renderer::CHOOSE => {
+                    let frame = frame.filter(|_| args.bool(0) == 1);
+                    view.folder.replace(frame.map(|f| f.clone()));
                     1
                 }
                 super::renderer::AUDIO => {
@@ -1054,6 +1201,13 @@ wrap_render_handler! {
             // SAFETY: CEF passes a BGRA buffer of `width` by `height`.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
             view.surface.paint(popup, pixels, width, height);
+        }
+
+        fn update_drag_cursor(&self, _browser: Option<&mut Browser>, operation: DragOperationsMask) {
+            if let Some(view) = view(self.id) {
+                let none = sys::cef_drag_operations_mask_t::DRAG_OPERATION_NONE;
+                view.set_files_wanted(*operation.as_ref() != none);
+            }
         }
 
         fn on_ime_composition_range_changed(
@@ -1829,6 +1983,11 @@ wrap_dialog_handler! {
             let (Some(view), Some(callback)) = (view(self.id), callback) else {
                 return 0;
             };
+            if let Some(frame) = view.folder.take() {
+                let callback = callback.clone();
+                glib::spawn_future_local(async move { view.choose_folder(frame, callback).await });
+                return 1;
+            }
             let filters = strings(accept_filters);
             view.choose_files(*mode.as_ref(), opt_string(title), opt_string(default_file_path), filters, callback.clone());
             1
@@ -1837,6 +1996,39 @@ wrap_dialog_handler! {
 }
 
 impl View {
+    /// Asks for a folder and gives `frame` its files.
+    async fn choose_folder(&self, frame: Frame, callback: FileDialogCallback) {
+        let Some(tree) = files::ask_folder(&self.widget()).await else {
+            callback.cancel();
+            return;
+        };
+        if let Some(mut message) =
+            process_message_create(Some(&CefString::from(super::renderer::FOLDER_FILES)))
+        {
+            let id = self.next_call.replace(self.next_call.get() + 1);
+            let (named, complete) = oneshot();
+            if let (Some(args), Some(mut paths)) = (message.argument_list(), list_value_create()) {
+                for (i, path) in tree.files.iter().enumerate() {
+                    paths.set_string(i, Some(&CefString::from(path.as_str())));
+                }
+                args.set_int(0, id);
+                args.set_list(1, Some(&mut paths));
+            }
+            self.calls.borrow_mut().insert(id, complete);
+            frame.send_process_message(
+                ProcessId::from(sys::cef_process_id_t::PID_RENDERER),
+                Some(&mut message),
+            );
+            // Answered once the page has them, before it gets the files.
+            let _ = named.await;
+        }
+        let mut list = CefStringList::new();
+        for path in &tree.paths {
+            list.append(path);
+        }
+        callback.cont(Some(&mut list));
+    }
+
     fn choose_files(
         &self,
         mode: sys::cef_file_dialog_mode_t,

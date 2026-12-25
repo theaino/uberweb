@@ -8,6 +8,7 @@ mod browser;
 mod chromium;
 mod completion;
 mod config;
+mod files;
 mod history;
 mod storage;
 mod tab;
